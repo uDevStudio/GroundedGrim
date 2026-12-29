@@ -267,7 +267,9 @@ public class BlockPlace {
             return state.getFacing() == bukkitFace;
         } else if (blockMaterial == StateTypes.COMPOSTER) { // Composters have solid faces except for on the top
             return face != BlockFace.UP;
-        } else if (blockMaterial == StateTypes.SOUL_SAND) { // Soul sand is considered to be a full block when placing things
+        } else if (blockMaterial == StateTypes.SOUL_SAND || blockMaterial == StateTypes.MUD) { // Considered to be full blocks when placing things
+            return true;
+        } else if (blockMaterial == StateTypes.HONEY_BLOCK && player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_26_4)) { // 26.4 gave honey a full support shape
             return true;
         } else if (blockMaterial == StateTypes.LADDER) { // Yes, although it breaks immediately, you can place blocks on ladders
             return state.getFacing().getOppositeFace() == bukkitFace;

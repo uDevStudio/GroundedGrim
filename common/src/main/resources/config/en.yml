@@ -88,9 +88,6 @@ Simulation:
     # Violation level threshold for setback
     # 1 for old behavior
     setback-violation-threshold: 1
-    # Max residual tolerance for firework look interpolation (blocks/tick)
-    # Increase to 0.10 if getting false positives during fast turns with fireworks
-    firework-residual-cap: 0.05
 
 # Flying prediction - validates creative/ability flying speed
 # This was previously disabled in GrimAC, allowing unlimited fly speed
@@ -131,7 +128,7 @@ NoSlow:
     # Flags by 0.03-0.2 consistently with NoSlow on
     threshold: 0.001
     # Setback fast on the first item to remove any advantage NoSlow gives
-    setbackvl: 5
+    setbackvl: 1
     # Decay's when the player uses an item AND is slowed by it
     decay: 0.05
 
@@ -215,12 +212,7 @@ Trigger:
         sample-size: 10
         max-spread: 50
 
-AirStuck:
-    # Enable AirStuck detection (teleports frozen players to ground)
-    # Disable if you don't want lagging players to be teleported
-    enabled: true
-    # Ticks without position packet before flagging (20 ticks = 1 second)
-    max-ticks: 40
+# AirStuck enable/disable and tunables are configured in checks.yml (section: checks.AirStuck).
 
 AutoTotem:
     a:

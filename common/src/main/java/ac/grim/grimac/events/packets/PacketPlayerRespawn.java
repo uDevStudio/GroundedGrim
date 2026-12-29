@@ -2,9 +2,11 @@ package ac.grim.grimac.events.packets;
 
 import ac.grim.grimac.GrimAPI;
 import ac.grim.grimac.checks.impl.badpackets.*;
-import ac.grim.grimac.checks.impl.elytra.ElytraC;
+import ac.grim.grimac.checks.impl.elytra.ElytraFrequency;
+import ac.grim.grimac.checks.impl.elytra.ElytraN;
+import ac.grim.grimac.checks.impl.movement.AirStuck;
+import ac.grim.grimac.checks.impl.movement.NoSlow;
 import ac.grim.grimac.player.GrimPlayer;
-import ac.grim.grimac.utils.chunks.ChunkSectionCache;
 import ac.grim.grimac.utils.data.KnownInput;
 import ac.grim.grimac.utils.data.SprintingState;
 import ac.grim.grimac.utils.data.TrackerData;
@@ -84,29 +86,46 @@ public class PacketPlayerRespawn extends PacketListenerAbstract {
             GrimPlayer player = GrimAPI.INSTANCE.getPlayerDataManager().getPlayer(event.getUser());
             if (player == null) return;
 
-            if (player.packetStateData.lastFood == health.getFood()
-                    && player.packetStateData.lastHealth == health.getHealth()
-                    && player.packetStateData.lastSaturation == health.getFoodSaturation()
+            if (health.getFood() > 20) {
+                health.setFood(20);
+                event.markForReEncode(true);
+            } else if (health.getFood() < 0) {
+                health.setFood(0);
+                event.markForReEncode(true);
+            }
+
+            byte newFood = (byte) health.getFood();
+            boolean isDead = health.getHealth() <= 0;
+
+            if (player.packetStateData.lastFood == newFood
+                    && !isDead // BadPacketsM needs all packets where the player dies for accuracy
+                    && !player.packetStateData.lastHealthUpdateWasDead
                     && IGNORE_SAME_VALUE_HEALTH_UPDATE)
                 return;
 
-            player.packetStateData.lastFood = health.getFood();
-            player.packetStateData.lastHealth = health.getHealth();
-            player.packetStateData.lastSaturation = health.getFoodSaturation();
+            player.packetStateData.lastFood = newFood;
+            player.packetStateData.lastHealthUpdateWasDead = isDead;
 
             player.sendTransaction();
 
-            if (health.getFood() == 20) { // Split so transaction before packet
-                player.latencyUtils.addRealTimeTask(player.lastTransactionReceived.get(), () -> player.food = 20);
+            if (newFood == 20) { // Split so transaction before packet
+                player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> player.food = 20);
             } else { // Split so transaction after packet
-                player.latencyUtils.addRealTimeTask(player.lastTransactionReceived.get() + 1, () -> player.food = health.getFood());
+                player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get() + 1, () -> player.food = newFood);
             }
 
-            if (health.getHealth() <= 0) {
+            if (isDead) {
+                player.packetStateData.nextMetaUseSeq();
+                player.packetStateData.nextClientUseSeq();
                 player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
                     player.compensatedEntities.self.isDead = true;
                     player.hasRotatedSinceSpawn = false;
+                    player.packetStateData.resetItemUseState();
                     player.checkManager.get(BadPacketsM.class).onDeath();
+                    AirStuck airStuck = player.checkManager.get(AirStuck.class);
+                    if (airStuck != null) airStuck.onDeath();
+                    ElytraN elytraN = player.checkManager.get(ElytraN.class);
+                    if (elytraN != null) elytraN.onDeath();
                 });
             } else {
                 player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get() + 1, () -> player.compensatedEntities.self.isDead = false);
@@ -124,6 +143,18 @@ public class PacketPlayerRespawn extends PacketListenerAbstract {
             player.entityID = joinGame.getEntityId();
             player.dimensionType = joinGame.getDimensionType();
             player.worldName = joinGame.getWorldName();
+            player.packetStateData.serverDimensionType = joinGame.getDimensionType();
+            player.packetStateData.serverWorldName = joinGame.getWorldName();
+
+            if (player.fireworks != null) {
+                player.fireworks.clearServerState();
+                if (player.lastTransactionSent.get() > 0 && player.latencyUtils != null) {
+                    player.addRealTimeTaskNext(player.fireworks::clear);
+                    event.getTasksAfterSend().add(player::sendTransaction);
+                }
+            }
+            // The client creates a new level on every login packet, which restarts its sequence
+            player.checkManager.get(BadPacketsH.class).onWorldChange();
 
             if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_15)
                     && event.getServerVersion().isNewerThanOrEquals(ServerVersion.V_1_15)) {
@@ -143,17 +174,33 @@ public class PacketPlayerRespawn extends PacketListenerAbstract {
 
             player.sendTransaction();
             event.getTasksAfterSend().add(player::sendTransaction);
+            player.packetStateData.nextMetaUseSeq();
+            player.packetStateData.nextClientUseSeq();
 
             // Force the player to accept a teleport before respawning
             // (We won't process movements until they accept a teleport, we won't let movements though either)
             // Also invalidate previous positions
             player.getSetbackTeleportUtil().hasAcceptedSpawnTeleport = false;
             player.getSetbackTeleportUtil().lastKnownGoodPosition = null;
+            player.getSetbackTeleportUtil().resetGravityChain();
             player.compensatedWorld.clearBlockBreakTarget();
+            if (player.checkManager != null) {
+                AirStuck airStuck = player.checkManager.get(AirStuck.class);
+                if (airStuck != null) airStuck.onRespawnRegionThread();
+                ElytraN elytraN = player.checkManager.get(ElytraN.class);
+                if (elytraN != null) elytraN.onRespawnRegionThread();
+            }
 
-            // clear server entity positions when the world changes
-            if (isWorldChange(player, respawn)) {
+            // clear server entity positions when the world changes (track send-side world to avoid double-RESPAWN race)
+            final boolean sendWorldChange = isSendWorldChange(player, respawn);
+            final boolean sendKeepTrackedData = this.hasFlag(respawn, KEEP_TRACKED_DATA);
+            player.packetStateData.serverDimensionType = respawn.getDimensionType();
+            player.packetStateData.serverWorldName = respawn.getWorldName().orElse(null);
+            if (sendWorldChange) {
                 player.compensatedEntities.serverPositionsMap.clear();
+            }
+            if (player.fireworks != null && shouldClearFireworksOnRespawn(player, sendWorldChange, sendKeepTrackedData)) {
+                player.fireworks.clearServerState();
             }
 
             player.addRealTimeTaskNow(player.cameraEntity::reset);
@@ -168,12 +215,20 @@ public class PacketPlayerRespawn extends PacketListenerAbstract {
                 player.clientClaimsLastOnGround = false;
                 player.onGround = false;
                 player.isInBed = false;
-                player.packetStateData.setSlowedByUsingItem(false);
+                player.packetStateData.resetItemUseState();
+                NoSlow noSlow = player.checkManager != null ? player.checkManager.getNoSlow() : null;
+                if (noSlow != null) {
+                    noSlow.clampBufferOnReset();
+                }
                 player.packetStateData.packetPlayerOnGround = false; // If somewhere else pulls last ground to fix other issues
                 player.packetStateData.lastClaimedPosition = Vector3d.zero();
                 player.filterMojangStupidityOnMojangStupidity.zero();
 
                 player.checkManager.get(BadPacketsM.class).onRespawn();
+                AirStuck airStuck = player.checkManager.get(AirStuck.class);
+                if (airStuck != null) airStuck.onRespawnNetty();
+                ElytraN elytraN = player.checkManager.get(ElytraN.class);
+                if (elytraN != null) elytraN.onRespawnNetty();
 
                 final boolean keepTrackedData = this.hasFlag(respawn, KEEP_TRACKED_DATA);
 
@@ -183,7 +238,7 @@ public class PacketPlayerRespawn extends PacketListenerAbstract {
                     player.compensatedEntities.self.hasGravity = true;
                     player.playerEntityHasGravity = true;
                     player.packetStateData.knownInput = KnownInput.DEFAULT;
-                    player.checkManager.get(ElytraC.class).exempt = true;
+                    player.checkManager.get(ElytraFrequency.class).exempt = true;
 
                     // 1.19.4 uses current sprinting, older versions use last sprinting
                     if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_19_4)) {
@@ -203,12 +258,15 @@ public class PacketPlayerRespawn extends PacketListenerAbstract {
                 }
 
                 // EVERYTHING gets reset on a cross dimensional teleport, clear chunks and entities!
-                if (isWorldChange(player, respawn)) {
+                final boolean worldChange = isWorldChange(player, respawn);
+                if (player.fireworks != null && shouldClearFireworksOnRespawn(player, worldChange, keepTrackedData)) {
+                    player.fireworks.clear();
+                }
+                if (worldChange) {
                     player.compensatedEntities.entityMap.clear();
                     player.compensatedWorld.activePistons.clear();
                     player.compensatedWorld.openShulkerBoxes.clear();
-                    ChunkSectionCache.releaseSharedSections(player.compensatedWorld);
-                    player.compensatedWorld.chunks.clear();
+                    player.compensatedWorld.clearChunks();
                     player.compensatedWorld.clearPredictions();
                     player.compensatedGeysers.clear();
                     player.compensatedWorld.isRaining = false;
@@ -218,6 +276,7 @@ public class PacketPlayerRespawn extends PacketListenerAbstract {
                 player.worldName = respawn.getWorldName().orElse(null);
 
                 player.compensatedEntities.serverPlayerVehicle = null; // All entities get removed on respawn
+                player.compensatedEntities.untrackedVehicle = null;
                 player.compensatedEntities.self = new PacketEntitySelf(player, player.compensatedEntities.self);
                 player.compensatedEntities.selfTrackedEntity = new TrackerData(0, 0, 0, 0, 0, EntityTypes.PLAYER, player.lastTransactionSent.get());
 
@@ -229,7 +288,7 @@ public class PacketPlayerRespawn extends PacketListenerAbstract {
                     player.checkManager.get(BadPacketsF.class).lastSprinting = false; // Pre 1.14 clients set this to false when creating new entity
                     // TODO: What the fuck viaversion, why do you throw out keep all metadata?
                     // The server doesn't even use it... what do we do?
-                    player.compensatedEntities.hasSprintingAttributeEnabled = false;
+                    player.compensatedEntities.removeSprintingAttribute();
                 }
                 player.pose = Pose.STANDING;
                 if (!keepTrackedData || player.getClientVersion().isOlderThan(ClientVersion.V_1_21_2)) {
@@ -245,19 +304,44 @@ public class PacketPlayerRespawn extends PacketListenerAbstract {
                 if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_16) && !this.hasFlag(respawn, KEEP_ATTRIBUTES)) {
                     // Reset attributes if not kept
                     player.compensatedEntities.self.resetAttributes();
-                    player.compensatedEntities.hasSprintingAttributeEnabled = false;
+                    player.compensatedEntities.removeSprintingAttribute();
                 }
             });
         }
     }
 
+    private static boolean shouldClearFireworksOnRespawn(@NotNull GrimPlayer player, boolean worldChange, boolean keepTrackedData) {
+        return worldChange
+                || !keepTrackedData
+                || player.getClientVersion().isOlderThan(ClientVersion.V_1_16)
+                || PacketEvents.getAPI().getServerManager().getVersion().isOlderThan(ServerVersion.V_1_16);
+    }
+
+    private static boolean isSendWorldChange(@NotNull GrimPlayer player, @NotNull WrapperPlayServerRespawn respawn) {
+        String currentWorld = player.packetStateData.serverWorldName != null ? player.packetStateData.serverWorldName : player.worldName;
+        var currentDim = player.packetStateData.serverDimensionType != null ? player.packetStateData.serverDimensionType : player.dimensionType;
+        return isWorldChangeBetween(player, respawn, currentWorld, currentDim);
+    }
+
     private static boolean isWorldChange(@NotNull GrimPlayer player, @NotNull WrapperPlayServerRespawn respawn) {
-        if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_16) && PacketEvents.getAPI().getServerManager().getVersion().isNewerThan(ServerVersion.V_1_16)) {
-            return !Objects.equals(respawn.getWorldName().orElse(null), player.worldName);
+        return isWorldChangeBetween(player, respawn, player.worldName, player.dimensionType);
+    }
+
+    private static boolean isWorldChangeBetween(
+            @NotNull GrimPlayer player,
+            @NotNull WrapperPlayServerRespawn respawn,
+            String currentWorldName,
+            com.github.retrooper.packetevents.protocol.world.dimension.DimensionType currentDimensionType
+    ) {
+        if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_16) && PacketEvents.getAPI().getServerManager().getVersion().isNewerThanOrEquals(ServerVersion.V_1_16)) {
+            return !Objects.equals(respawn.getWorldName().orElse(null), currentWorldName);
         }
 
+        if (currentDimensionType == null) {
+            return true;
+        }
         ClientVersion version = PacketEvents.getAPI().getServerManager().getVersion().toClientVersion();
-        return respawn.getDimensionType().getId(version) != player.dimensionType.getId(version)
-                || !Objects.equals(respawn.getDimensionType().getName(), player.dimensionType.getName());
+        return respawn.getDimensionType().getId(version) != currentDimensionType.getId(version)
+                || !Objects.equals(respawn.getDimensionType().getName(), currentDimensionType.getName());
     }
 }

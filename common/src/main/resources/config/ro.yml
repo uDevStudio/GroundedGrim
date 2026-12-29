@@ -88,9 +88,6 @@ Simulation:
     # Pragul de încălcare pentru setback
     # 1 pentru comportamentul vechi
     setback-violation-threshold: 1
-    # Max residual tolerance for firework look interpolation (blocks/tick)
-    # Increase to 0.10 if getting false positives during fast turns with fireworks
-    firework-residual-cap: 0.05
 
 # Flying prediction - validates creative/ability flying speed
 # This was previously disabled in GrimAC, allowing unlimited fly speed
@@ -131,7 +128,7 @@ NoSlow:
     # Marchează între 0.03-0.2 constant cu NoSlow activ
     threshold: 0.001
     # Setback rapid la primul obiect pentru a elimina orice avantaj dat de NoSlow
-    setbackvl: 5
+    setbackvl: 1
     # Scade atunci când jucătorul folosește un item ȘI este încetinit de acesta
     decay: 0.05
 

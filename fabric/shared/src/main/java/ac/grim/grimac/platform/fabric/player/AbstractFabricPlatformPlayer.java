@@ -15,6 +15,7 @@ import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPl
 import com.github.retrooper.packetevents.util.Vector3d;
 import com.github.retrooper.packetevents.util.adventure.AdventureSerializer;
 import net.kyori.adventure.text.Component;
+import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 public abstract class AbstractFabricPlatformPlayer<T> extends AbstractFabricGrimEntity<T> implements PlatformPlayer {
@@ -100,7 +101,17 @@ public abstract class AbstractFabricPlatformPlayer<T> extends AbstractFabricGrim
 
     @Override
     public void resetFallDistance() {
-        handle().clearFallDistance();
+        setFallDistance(0.0f);
+    }
+
+    @Override
+    public float getFallDistance() {
+        return handle().readFallDistance();
+    }
+
+    @Override
+    public void setFallDistance(float fallDistance) {
+        handle().writeFallDistance(fallDistance);
     }
 
     @Override
@@ -157,4 +168,6 @@ public abstract class AbstractFabricPlatformPlayer<T> extends AbstractFabricGrim
     public boolean isDead() {
         return handle().isDead();
     }
+
+    public abstract void injectTaskIntoPacketLoop(@NotNull Runnable runnable);
 }

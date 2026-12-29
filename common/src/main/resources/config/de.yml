@@ -88,9 +88,6 @@ Simulation:
     # Schwellenwert für die Verletzungsstufe für den Rückschlag
     # 1 für das alte Verhalten
     setback-violation-threshold: 1
-    # Max residual tolerance for firework look interpolation (blocks/tick)
-    # Increase to 0.10 if getting false positives during fast turns with fireworks
-    firework-residual-cap: 0.05
 
 # Flying prediction - validates creative/ability flying speed
 # This was previously disabled in GrimAC, allowing unlimited fly speed
@@ -131,7 +128,7 @@ NoSlow:
     # Flags um 0,03-0,2 konsequent mit NoSlow on
     threshold: 0.001
     # Schnell auf das erste Element zurücksetzen, um jeden Vorteil von NoSlow zu beseitigen
-    setbackvl: 5
+    setbackvl: 1
     # Verfall ist, wenn der Spieler einen Gegenstand benutzt UND dadurch verlangsamt wird
     decay: 0.05
 

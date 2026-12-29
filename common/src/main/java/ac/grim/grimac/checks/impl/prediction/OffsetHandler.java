@@ -17,7 +17,7 @@ import org.jetbrains.annotations.NotNull;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
-@CheckData(name = "Simulation", stableKey = "grim.prediction.simulation", description = "Moved differently than predicted movement simulation", decay = 0.02)
+@CheckData(name = "Simulation", stableKey = "grim.prediction.simulation", description = "Moved differently than predicted movement simulation", decay = 0.02f)
 public class OffsetHandler extends Check implements PostPredictionListener {
     private static final Verbose V = Verbose.of("{offset}");
 
@@ -109,7 +109,20 @@ public class OffsetHandler extends Check implements PostPredictionListener {
                     flags.incrementAndGet();
                     predictionComplete.setIdentifier(flagId);
 
-                    if ((advantageGained >= maxAdvantage || offset >= immediateSetbackThreshold)
+                    boolean upwardMicroHop = immediateSetbackThreshold != Double.MAX_VALUE
+                            && offset >= 0.05
+                            && player.actualMovement.getY() > 0
+                            && player.uncertaintyHandler.offsetY >= 0.05
+                            && !player.exemptOnGround()
+                            && !player.wasTouchingWater
+                            && !player.wasTouchingLava
+                            && !player.isClimbing
+                            && !player.isGliding
+                            && !player.wasGliding
+                            && !player.uncertaintyHandler.influencedByBouncyBlock()
+                            && !player.uncertaintyHandler.lastExplosionOrKb.hasOccurredSince(2);
+
+                    if ((advantageGained >= maxAdvantage || offset >= immediateSetbackThreshold || upwardMicroHop)
                             && !isNoSetbackPermission()
                             && violations >= setbackViolationThreshold) {
                         player.getSetbackTeleportUtil().executeViolationSetback();

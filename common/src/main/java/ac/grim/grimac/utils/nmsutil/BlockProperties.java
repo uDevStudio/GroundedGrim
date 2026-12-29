@@ -26,8 +26,10 @@ import lombok.experimental.UtilityClass;
 @UtilityClass
 public class BlockProperties {
     public static float getFrictionInfluencedSpeed(float blockFriction, GrimPlayer player) {
-        float movementSpeed = (float) player.speed;
+        return getFrictionInfluencedSpeed(blockFriction, player, (float) player.speed);
+    }
 
+    public static float getFrictionInfluencedSpeed(float blockFriction, GrimPlayer player, float movementSpeed) {
         if (player.lastOnGround) {
             blockFriction = getModifiedFriction(blockFriction, player);
 
@@ -181,6 +183,9 @@ public class BlockProperties {
             friction = 0.8f;
         if (material == StateTypes.PACKED_ICE) friction = 0.98f;
         if (material == StateTypes.FROSTED_ICE) friction = 0.98f;
+        if (material == StateTypes.BRITTLE_ICE) friction = 0.98f;
+        if ((material == StateTypes.PACKED_ICE_BRICKS || material == StateTypes.CHISELED_PACKED_ICE) && player.getClientVersion().isOlderThan(ClientVersion.V_26_4))
+            friction = 0.98f;
         if (material == StateTypes.BLUE_ICE) {
             friction = 0.98f;
             if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_13))

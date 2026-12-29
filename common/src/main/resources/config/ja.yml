@@ -90,9 +90,6 @@ Simulation:
     # セットバックの違反レベル閾値
     # 旧仕様の挙動は 1 です
     setback-violation-threshold: 1
-    # Max residual tolerance for firework look interpolation (blocks/tick)
-    # Increase to 0.10 if getting false positives during fast turns with fireworks
-    firework-residual-cap: 0.05
 
 # Flying prediction - validates creative/ability flying speed
 # This was previously disabled in GrimAC, allowing unlimited fly speed
@@ -133,7 +130,7 @@ NoSlow:
     # NoSlow（速度低下なし）の状態では、0.03〜0.2の範囲で一貫してフラグが立ちます
     threshold: 0.001
     # NoSlowによるアドバンテージを無効化するため、最初の項目で即座にセットバックさせます
-    setbackvl: 5
+    setbackvl: 1
     # プレイヤーがアイテム使用時に速度低下が発生する場合、この値によりアドバンテージの累積が減少します
     decay: 0.05
 

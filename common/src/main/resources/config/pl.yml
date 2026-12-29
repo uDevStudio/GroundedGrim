@@ -88,9 +88,6 @@ Simulation:
     # Próg poziomu naruszeń wymagany do cofnięcia.
     # 1 dla starego zachowania.
     setback-violation-threshold: 1
-    # Max residual tolerance for firework look interpolation (blocks/tick)
-    # Increase to 0.10 if getting false positives during fast turns with fireworks
-    firework-residual-cap: 0.05
 
 # Flying prediction - validates creative/ability flying speed
 # This was previously disabled in GrimAC, allowing unlimited fly speed
@@ -131,7 +128,7 @@ NoSlow:
     # Konsekwentnie wykrywa odchylenia o 0.03-0.2 przy włączonym NoSlow.
     threshold: 0.001
     # Szybkie cofnięcie przy pierwszym użyciu przedmiotu, aby usunąć przewagę dawaną przez NoSlow.
-    setbackvl: 5
+    setbackvl: 1
     # Spadek naruszeń, gdy gracz używa przedmiotu I jest przez niego spowalniany.
     decay: 0.05
 

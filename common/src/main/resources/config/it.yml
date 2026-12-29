@@ -81,9 +81,6 @@ Simulation:
     # Soglia del livello di violazione per il setback
     # 1 per il comportamento precedente
     setback-violation-threshold: 1
-    # Max residual tolerance for firework look interpolation (blocks/tick)
-    # Increase to 0.10 if getting false positives during fast turns with fireworks
-    firework-residual-cap: 0.05
 
 # Flying prediction - validates creative/ability flying speed
 # This was previously disabled in GrimAC, allowing unlimited fly speed
@@ -125,7 +122,7 @@ NoSlow:
     # Limite per rilevare l'uso scorretto dell'oggetto
     threshold: 0.001
     # Livello di violazione per l'uso scorretto dell'oggetto
-    setbackvl: 5
+    setbackvl: 1
     # Decadimento per l'uso scorretto dell'oggetto
     decay: 0.05
 

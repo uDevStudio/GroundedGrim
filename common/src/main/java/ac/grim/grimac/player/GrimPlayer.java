@@ -10,6 +10,7 @@ import ac.grim.grimac.checks.Check;
 import ac.grim.grimac.checks.impl.aim.processor.AimProcessor;
 import ac.grim.grimac.checks.impl.misc.ClientBrand;
 import ac.grim.grimac.checks.impl.misc.TransactionOrder;
+import ac.grim.grimac.checks.impl.movement.AirStuck;
 import ac.grim.grimac.checks.impl.packetorder.PacketOrderProcessor;
 import ac.grim.grimac.events.packets.CheckManagerListener;
 import ac.grim.grimac.events.packets.PacketEntityReplication;
@@ -19,6 +20,8 @@ import ac.grim.grimac.manager.player.features.FeatureManagerImpl;
 import ac.grim.grimac.manager.player.handlers.DefaultResyncHandler;
 import ac.grim.grimac.manager.player.handlers.NoOpResyncHandler;
 import ac.grim.grimac.platform.api.player.PlatformPlayer;
+import ac.grim.grimac.platform.api.scheduler.EntityScheduler;
+import ac.grim.grimac.platform.api.scheduler.PlatformScheduler;
 import ac.grim.grimac.predictionengine.EntityFluidInteraction;
 import ac.grim.grimac.predictionengine.MovementCheckRunner;
 import ac.grim.grimac.predictionengine.PointThreeEstimator;
@@ -37,6 +40,7 @@ import ac.grim.grimac.utils.data.packetentity.PacketEntity;
 import ac.grim.grimac.utils.data.packetentity.PacketEntityHappyGhast;
 import ac.grim.grimac.utils.data.packetentity.PacketEntityNautilus;
 import ac.grim.grimac.utils.data.packetentity.PacketEntitySelf;
+import ac.grim.grimac.utils.data.tags.SyncedTag;
 import ac.grim.grimac.utils.data.tags.SyncedTags;
 import ac.grim.grimac.utils.enums.FluidTag;
 import ac.grim.grimac.utils.enums.Pose;
@@ -71,9 +75,14 @@ import com.github.retrooper.packetevents.protocol.player.GameMode;
 import com.github.retrooper.packetevents.protocol.player.User;
 import com.github.retrooper.packetevents.protocol.world.BlockFace;
 import com.github.retrooper.packetevents.protocol.world.dimension.DimensionType;
+import com.github.retrooper.packetevents.protocol.world.generation.fluids.Fluid;
+import com.github.retrooper.packetevents.protocol.world.generation.fluids.Fluids;
+import com.github.retrooper.packetevents.protocol.world.states.WrappedBlockState;
+import com.github.retrooper.packetevents.protocol.world.states.type.StateType;
 import com.github.retrooper.packetevents.util.Vector3d;
 import com.github.retrooper.packetevents.util.Vector3i;
 import com.github.retrooper.packetevents.wrapper.PacketWrapper;
+import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientPlayerFlying;
 import com.github.retrooper.packetevents.wrapper.play.server.*;
 import com.viaversion.viaversion.api.Via;
 import com.viaversion.viaversion.api.connection.UserConnection;
@@ -101,6 +110,7 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -139,8 +149,8 @@ public class GrimPlayer implements GrimUser {
     private long playerClockAtLeast = System.nanoTime();
     public double lastWasClimbing;
     public boolean canSwimHop;
-    public int riptideSpinAttackTicks;
-    public int powderSnowFrozenTicks;
+    public byte riptideSpinAttackTicks = -1;
+    public short powderSnowFrozenTicks;
     public boolean hasGravity = true;
     public final long joinTime = System.currentTimeMillis();
     public boolean playerEntityHasGravity = true;
@@ -164,10 +174,13 @@ public class GrimPlayer implements GrimUser {
     public float pitch;
     public float lastYaw;
     public float lastPitch;
+    public float lastTickYaw;
+    public float lastTickPitch;
     public boolean onGround;
     public boolean lastOnGround;
     public boolean isSneaking;
     public boolean wasSneaking;
+    public float sneakOffset;
     public boolean isSprinting;
     public boolean lastSprinting;
     // The client updates sprinting attribute at end of each tick
@@ -192,7 +205,7 @@ public class GrimPlayer implements GrimUser {
     public boolean isSlowMovement;
     public boolean isInBed;
     public boolean lastInBed;
-    public int food = 20;
+    public byte food = 20;
     public float depthStriderLevel;
     public float sneakingSpeedMultiplier = 0.3f;
     public float flySpeed = 0.05f; // vanilla default, updated from PLAYER_ABILITIES packet
@@ -235,13 +248,15 @@ public class GrimPlayer implements GrimUser {
     // Keep track of basetick stuff
     public final @NotNull Vector3dm baseTickAddition = new Vector3dm();
     public final @NotNull Vector3dm baseTickWaterPushing = new Vector3dm();
+    public final @NotNull Vector3dm baseTickApplied = new Vector3dm();
     public @NotNull Vector3dm startTickClientVel = new Vector3dm();
+    public double preMoveY = Double.NaN;
     public @Nullable VelocityData firstBreadKB;
     public @Nullable VelocityData likelyKB;
     public @Nullable VelocityData firstBreadExplosion;
     public @Nullable VelocityData likelyExplosions;
-    public int minAttackSlow;
-    public int maxAttackSlow;
+    public byte minAttackSlow;
+    public byte maxAttackSlow;
     public @MonotonicNonNull GameMode gamemode;
     public @MonotonicNonNull DimensionType dimensionType;
     public @Nullable String worldName;
@@ -271,12 +286,15 @@ public class GrimPlayer implements GrimUser {
     public boolean serverOpenedInventoryThisTick;
     // Whether this tick's movement intersected a nether portal block (see MultiActionsD)
     public boolean intersectedWithNetherPortal;
+    public boolean touchedWaterWhileMoving;
+    public boolean isInPowderSnow;
+    public boolean wasInPowderSnow;
     // start config
     private boolean debugPacketCancel;
-    private int spamThreshold = 100;
-    private int maxTransactionTime = 60;
+    private short spamThreshold = 100;
+    private short maxTransactionTime = 60;
     @Getter private boolean ignoreDuplicatePacketRotation = true;
-    @Getter @Setter private boolean experimentalChecks = false;
+    @Getter @Setter private volatile boolean experimentalChecks = false;
     @Getter private boolean cancelDuplicatePacket = true;
     @Getter @Setter private boolean exemptElytra;
     @Getter @Setter private boolean forceStuckSpeed = true;
@@ -286,13 +304,14 @@ public class GrimPlayer implements GrimUser {
     @Getter private boolean resetItemUsageOnSlotChange;
     @Getter private boolean resetItemUsageOnItemUse;
     // end config
-    public boolean noModifyPacketPermission;
+    public volatile boolean noModifyPacketPermission;
     // Staff have no reason to be lied to, and a fake name in their own tab completion is pure noise
     public boolean noSpoofPermission;
-    public boolean noSetbackPermission;
+    public volatile boolean noSetbackPermission;
     // This variable is for support with test servers that want to be able to disable grim
     // Grim disabler 2022 still working!
-    public boolean disableGrim;
+    public volatile boolean disableGrim;
+    public volatile long lastAnyPacketNanos = System.nanoTime();
     public final @NotNull ArrayDeque<@NotNull Movement> movementThisTick = new ArrayDeque<>(8);
     public final @NotNull List<@NotNull Movement> finalMovementsThisTick = new ObjectArrayList<>();
     public final @NotNull LongSet visitedBlocks = new LongOpenHashSet();
@@ -300,7 +319,7 @@ public class GrimPlayer implements GrimUser {
     public boolean wasLastPredictionCompleteChecked;
     public boolean isJumping;
     public boolean lastJumping;
-    public final @NotNull EntityFluidInteraction fluidInteraction = new EntityFluidInteraction(this, FluidTag.WATER, FluidTag.LAVA);
+    public final @NotNull EntityFluidInteraction fluidInteraction;
     public boolean canFloatWhileRidden;
 
     public GrimPlayer(@NotNull User user) {
@@ -320,6 +339,7 @@ public class GrimPlayer implements GrimUser {
         this.checkManager = new CheckManager(this);
         this.punishmentManager = new PunishmentManager(this);
         this.tagManager = new SyncedTags(this); // must be after this.user = user
+        this.fluidInteraction = EntityFluidInteraction.create(this);
         this.movementCheckRunner = new MovementCheckRunner(this);
 
         this.uncertaintyHandler = new UncertaintyHandler(this); // must be after checkmanager
@@ -378,6 +398,9 @@ public class GrimPlayer implements GrimUser {
     public Set<VectorData> getPossibleVelocitiesMinusKnockback() {
         Set<VectorData> possibleMovements = new HashSet<>();
         possibleMovements.add(new VectorData(clientVelocity, VectorData.VectorType.Normal));
+        for (Vector3dm velocity : fireworks.possibleVelocities) {
+            possibleMovements.add(new VectorData(velocity, VectorData.VectorType.Firework));
+        }
 
         // A player cannot swim hop (> 0 y vel) and be on the ground
         // Fixes bug with underwater stepping movement being confused with swim hopping movement
@@ -391,6 +414,7 @@ public class GrimPlayer implements GrimUser {
                 PotentSulfurGeyser.launchEntityTicker(this, vector, false);
             }
 
+            vector.setY(vector.getY() + baseTickApplied.getY());
             possibleMovements.add(new VectorData(vector, VectorData.VectorType.Swimhop));
         }
 
@@ -402,7 +426,17 @@ public class GrimPlayer implements GrimUser {
         }
 
         if (lastWasClimbing != 0) {
-            possibleMovements.add(new VectorData(clientVelocity.clone().setY(lastWasClimbing + baseTickAddition.getY()), VectorData.VectorType.Climbable));
+            Vector3dm vector = clientVelocity.clone().setY(lastWasClimbing);
+            if (getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_21_2)) {
+                Collisions.resolveBlockEffects(this, vector, true, finalMovementsThisTick);
+            }
+
+            if (getClientVersion().isNewerThanOrEquals(ClientVersion.V_26_2)) {
+                PotentSulfurGeyser.launchEntityTicker(this, vector, false);
+            }
+
+            vector.setY(vector.getY() + baseTickApplied.getY());
+            possibleMovements.add(new VectorData(vector, VectorData.VectorType.Climbable));
         }
 
         // Knockback takes precedence over piston pushing in my testing
@@ -459,7 +493,7 @@ public class GrimPlayer implements GrimUser {
 
             // A transaction means a new tick, so handle any block interactions
             CheckManagerListener.handleQueuedPlaces(this, false, 0, 0, System.currentTimeMillis());
-            CheckManagerListener.handleQueuedBreaks(this, false, 0, 0, System.currentTimeMillis());
+            CheckManagerListener.handleQueuedBreaks(this, false, 0, 0);
             latencyUtils.handleNettySyncTransaction(lastTransactionReceived.get());
         }
 
@@ -477,6 +511,7 @@ public class GrimPlayer implements GrimUser {
 
     public void baseTickAddVector(double x, double y, double z) {
         clientVelocity.add(x, y, z);
+        baseTickApplied.add(x, y, z);
     }
 
     public void trackBaseTickAddition(@NotNull Vector3dm vector) {
@@ -490,7 +525,10 @@ public class GrimPlayer implements GrimUser {
     public float getMaxUpStep() {
         final PacketEntitySelf self = compensatedEntities.self;
         final PacketEntity riding = self.getRiding();
-        if (riding == null) return (float) self.getAttributeValue(Attributes.STEP_HEIGHT);
+        if (riding == null) {
+            if (isSneaking && !lastOnGround && getClientVersion().isOlderThan(ClientVersion.V_1_8)) return 0f;
+            return (float) self.getAttributeValue(Attributes.STEP_HEIGHT);
+        }
 
         if (riding.isBoat) {
             return 0f;
@@ -519,7 +557,6 @@ public class GrimPlayer implements GrimUser {
             return;
         }
 
-        lastTransSent = System.currentTimeMillis();
         short transactionID = (short) (-1 * (transactionIDCounter.getAndIncrement() & 0x7FFF));
         try {
 
@@ -549,6 +586,7 @@ public class GrimPlayer implements GrimUser {
     }
 
     public double getEyeHeight() {
+        if (getClientVersion().isOlderThan(ClientVersion.V_1_8)) return 1.62f - sneakOffset;
         return getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_9) ?
                 compensatedEntities.self.getAttributeValue(Attributes.SCALE) * pose.eyeHeight
                 : isSneaking ? 1.54f : 1.62f;
@@ -609,6 +647,13 @@ public class GrimPlayer implements GrimUser {
         if (this.platformPlayer == null) {
             this.platformPlayer = GrimAPI.INSTANCE.getPlatformPlayerFactory().getFromUUID(uuid);
             updatePermissions();
+        }
+
+        if (checkManager != null) {
+            AirStuck airStuck = checkManager.get(AirStuck.class);
+            if (airStuck != null) {
+                airStuck.onPollData();
+            }
         }
 
         // Datastore session heartbeat — throttled internally to once per
@@ -697,6 +742,7 @@ public class GrimPlayer implements GrimUser {
         return isPointThree() ? 0.03 : 0.0002;
     }
 
+    @Contract(pure = true)
     public ClientVersion getClientVersion() {
         // If temporarily null, assume server version...
         return Objects.requireNonNullElseGet(user.getClientVersion(), () -> ClientVersion.getById(PacketEvents.getAPI().getServerManager().getVersion().getProtocolVersion()));
@@ -738,9 +784,9 @@ public class GrimPlayer implements GrimUser {
     public Vector3dm[] getPossibleLookVectors(boolean isPrediction) {
         List<Vector3dm> possibleLookDirs = new ArrayList<>(Collections.singletonList(ReachUtils.getLook(this, this.yaw, this.pitch)));
         if (!isPrediction) {
-            possibleLookDirs.add(ReachUtils.getLook(this, this.lastYaw, this.pitch));
+            possibleLookDirs.add(ReachUtils.getLook(this, this.lastTickYaw, this.pitch));
             if (this.getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_9)) {
-                possibleLookDirs.add(ReachUtils.getLook(this, this.lastYaw, this.lastPitch));
+                possibleLookDirs.add(ReachUtils.getLook(this, this.lastTickYaw, this.lastTickPitch));
             }
             if (this.getClientVersion().isOlderThan(ClientVersion.V_1_8)) {
                 possibleLookDirs = Collections.singletonList(ReachUtils.getLook(this, this.yaw, this.pitch));
@@ -793,6 +839,15 @@ public class GrimPlayer implements GrimUser {
         return checkManager.getSetbackUtil();
     }
 
+    public @Nullable RotationData getPendingRotation(@NotNull WrapperPlayClientPlayerFlying flying) {
+        if (!flying.hasRotationChanged() || flying.hasPositionChanged() || flying.isOnGround() || flying.isHorizontalCollision()) {
+            return null;
+        }
+
+        RotationData data = pendingRotations.peek();
+        return data != null && data.transaction() == getLastTransactionReceived() ? data : null;
+    }
+
     public boolean wouldCollisionResultFlagGroundSpoof(double inputY, double collisionY) {
         boolean verticalCollision = inputY != collisionY;
         boolean calculatedOnGround = verticalCollision && inputY < 0.0D;
@@ -810,7 +865,8 @@ public class GrimPlayer implements GrimUser {
     public boolean exemptOnGround() {
         return inVehicle()
                 || Collections.max(uncertaintyHandler.pistonX) != 0 || Collections.max(uncertaintyHandler.pistonY) != 0
-                || Collections.max(uncertaintyHandler.pistonZ) != 0 || uncertaintyHandler.isStepMovement
+                || Collections.max(uncertaintyHandler.pistonZ) != 0
+                || (uncertaintyHandler.isStepMovement && actualMovement.getY() > 0)
                 || isFlying || compensatedEntities.self.isDead || isInBed || lastInBed || uncertaintyHandler.lastFlyingStatusChange.hasOccurredSince(30)
                 || uncertaintyHandler.lastHardCollidingLerpingEntity.hasOccurredSince(3) || uncertaintyHandler.isOrWasNearGlitchyBlock;
     }
@@ -878,7 +934,7 @@ public class GrimPlayer implements GrimUser {
             // Pre-1.14 players desync sprinting attribute when in vehicle to be false, sprinting itself doesn't change
             // 1.21.5 introduced this again! (only in dummy vehicles?)
             if (getClientVersion().isOlderThanOrEquals(ClientVersion.V_1_14)) {
-                compensatedEntities.hasSprintingAttributeEnabled = false;
+                compensatedEntities.removeSprintingAttribute();
             }
         });
     }
@@ -910,7 +966,19 @@ public class GrimPlayer implements GrimUser {
     }
 
     public void resyncGlidingState() {
-        if (platformPlayer != null) platformPlayer.resyncSharedFlags();
+        PlatformPlayer target = this.platformPlayer;
+        if (target == null) return;
+        PlatformScheduler scheduler = GrimAPI.INSTANCE.getLoader() != null ? GrimAPI.INSTANCE.getScheduler() : null;
+        EntityScheduler entityScheduler = scheduler != null ? scheduler.getEntityScheduler() : null;
+        if (entityScheduler != null) {
+            entityScheduler.execute(target, GrimAPI.INSTANCE.getGrimPlugin(), () -> {
+                if (target.isOnline()) {
+                    target.resyncSharedFlags();
+                }
+            }, null, 0);
+        } else {
+            target.resyncSharedFlags();
+        }
     }
 
     public boolean canPlaceGameMasterBlocks() {
@@ -950,7 +1018,12 @@ public class GrimPlayer implements GrimUser {
     @Override
     public void runSafely(Runnable runnable) {
         Objects.requireNonNull(runnable, "runnable");
-        ChannelHelper.runInEventLoop(this.user.getChannel(), runnable);
+        Object channel = this.user != null ? this.user.getChannel() : null;
+        if (channel == null) {
+            runnable.run();
+            return;
+        }
+        ChannelHelper.runInEventLoop(channel, runnable);
     }
 
     @Override
@@ -1019,8 +1092,16 @@ public class GrimPlayer implements GrimUser {
     }
 
     public void runNettyTaskInMs(@NotNull Runnable runnable, int ms) {
+        scheduleNettyTaskInMs(runnable, ms);
+    }
+
+    public @Nullable ScheduledFuture<?> scheduleNettyTaskInMs(@NotNull Runnable runnable, int ms) {
         Objects.requireNonNull(runnable, "runnable");
-        ((Channel) user.getChannel()).eventLoop().schedule(runnable, ms, TimeUnit.MILLISECONDS);
+        Object channelObj = user != null ? user.getChannel() : null;
+        if (!(channelObj instanceof Channel channel)) {
+            return null;
+        }
+        return channel.eventLoop().schedule(runnable, ms, TimeUnit.MILLISECONDS);
     }
 
     @Override
@@ -1028,8 +1109,8 @@ public class GrimPlayer implements GrimUser {
         updatePermissions();
         featureManager.onReload(config);
         debugPacketCancel = config.getBooleanElse("debug-packet-cancel", false);
-        spamThreshold = config.getIntElse("packet-spam-threshold", 100);
-        maxTransactionTime = GrimMath.clamp(config.getIntElse("max-transaction-time", 60), 1, 180);
+        spamThreshold = (short) GrimMath.clamp(config.getIntElse("packet-spam-threshold", 100), -1, Short.MAX_VALUE);
+        maxTransactionTime = (short) GrimMath.clamp(config.getIntElse("max-transaction-time", 60), 1, 180);
         ignoreDuplicatePacketRotation = config.getBooleanElse("ignore-duplicate-packet-rotation", true);
         cancelDuplicatePacket = config.getBooleanElse("cancel-duplicate-packet", true);
 
@@ -1158,6 +1239,25 @@ public class GrimPlayer implements GrimUser {
         return this.viaUserConnection;
     }
 
+    /** Block type the client mines. Global state IDs are relative to a protocol's palette. */
+    public StateType getClientMiningBlockType(WrappedBlockState state) {
+        StateType type = state.getType();
+        ClientVersion version = getClientVersion();
+        // If client is older than the server, fetch block client actually sees from via
+        // otherwise just return the server-side block (since if client is >= server version the block is guaranteed to exist in client version)
+        if (type.isAir() || version.isNewerThanOrEquals(PacketEvents.getAPI().getServerManager().getVersion().toClientVersion())) {
+            return type;
+        }
+        if (!ViaVersionUtil.isAvailable || getViaUserConnection() == null) {
+            // With translation on a proxy, only types represented in the client registry are known.
+            return WrappedBlockState.getDefaultState(version, type).getType();
+        }
+        // TODO this lazy loads PacketEvents mappings for older versions for clients on versions older than the servers, increasing memory usage
+        //  * its the only thing we use non-native mappings for behind ViaVersion
+        //  * can we translate back "up" to server version and run check against server version to avoid loading older registries?
+        return WrappedBlockState.getByGlobalId(version, getViaTranslatedClientBlockID(state.getGlobalId())).getType();
+    }
+
     public int getViaTranslatedClientBlockID(int blockStateId) {
         final UserConnection connection = getViaUserConnection();
         if (connection == null) {
@@ -1185,6 +1285,22 @@ public class GrimPlayer implements GrimUser {
     public double getFluidHeight(FluidTag fluidTag) {
         if (getClientVersion().isOlderThanOrEquals(ClientVersion.V_1_21_11)) return this.fluidHeight.getDouble(fluidTag);
         return this.fluidInteraction.getFluidHeight(fluidTag);
+    }
+
+    public double getFluidJumpHeight(FluidTag travelFluid) {
+        if (getClientVersion().isNewerThanOrEquals(ClientVersion.V_26_4)) {
+            return this.fluidInteraction.getMaxFluidHeight();
+        }
+
+        return getFluidHeight(travelFluid);
+    }
+
+    public boolean isInFluid(SyncedTag<Fluid> tag) {
+        if (getClientVersion().isOlderThan(ClientVersion.V_26_3)) {
+            return (tag.contains(Fluids.WATER) && wasTouchingWater) || (tag.contains(Fluids.LAVA) && wasTouchingLava);
+        }
+
+        return this.fluidInteraction.getFluidHeight(tag) > 0;
     }
 
     public boolean isEyeInFluid(FluidTag fluidTag) {

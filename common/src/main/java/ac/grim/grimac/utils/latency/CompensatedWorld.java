@@ -24,6 +24,8 @@ import com.github.retrooper.packetevents.PacketEvents;
 import com.github.retrooper.packetevents.manager.server.ServerVersion;
 import com.github.retrooper.packetevents.protocol.entity.type.EntityTypes;
 import com.github.retrooper.packetevents.protocol.player.ClientVersion;
+import com.github.retrooper.packetevents.protocol.world.generation.fluids.Fluid;
+import com.github.retrooper.packetevents.protocol.world.generation.fluids.Fluids;
 import com.github.retrooper.packetevents.protocol.player.DiggingAction;
 import com.github.retrooper.packetevents.protocol.player.User;
 import com.github.retrooper.packetevents.protocol.world.BlockFace;
@@ -55,6 +57,7 @@ import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientUs
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenHashMap;
 import lombok.Getter;
@@ -100,7 +103,9 @@ public class CompensatedWorld implements PacketWorld {
 
     public CompensatedWorld(@NotNull GrimPlayer player) {
         this.player = player;
-        this.chunks = new Long2ObjectOpenHashMap<>(81, 0.5f);
+        // Already acknowledged latency tasks can run inline on the caller's thread.
+        // Keep lookups and structural changes on one monitor per player.
+        this.chunks = Long2ObjectMaps.synchronize(new Long2ObjectOpenHashMap<>(81, 0.5f));
         this.noNegativeBlocks = player.getClientVersion().isOlderThanOrEquals(ClientVersion.V_1_16_4);
     }
 
@@ -123,13 +128,23 @@ public class CompensatedWorld implements PacketWorld {
     }
 
     public void handlePredictionConfirmation(int prediction) {
-        for (Iterator<Int2ObjectMap.Entry<List<Vector3i>>> it = serverIsCurrentlyProcessingThesePredictions.int2ObjectEntrySet().iterator(); it.hasNext(); ) {
-            Map.Entry<Integer, List<Vector3i>> iter = it.next();
-            if (iter.getKey() <= prediction) {
-                applyBlockChanges(iter.getValue());
-                it.remove();
+        if (player.getClientVersion().isOlderThanOrEquals(ClientVersion.V_1_18_2)) return; // No predictions
+        // Nothing predicted and nothing waiting to be
+        if (serverIsCurrentlyProcessingThesePredictions.isEmpty() && player.placeUseItemPackets.isEmpty()) return;
+
+        // A place or use item is only replayed at the client's next movement packet or transaction, so the server can
+        // acknowledge it before we have predicted it. Look the predictions up once the client has this packet,
+        // by then anything it acknowledges has been replayed
+        player.sendTransaction();
+        player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
+            for (Iterator<Int2ObjectMap.Entry<List<Vector3i>>> it = serverIsCurrentlyProcessingThesePredictions.int2ObjectEntrySet().iterator(); it.hasNext(); ) {
+                Map.Entry<Integer, List<Vector3i>> iter = it.next();
+                if (iter.getKey() <= prediction) {
+                    revertPredictions(iter.getValue());
+                    it.remove();
+                }
             }
-        }
+        });
     }
 
     public void handleBlockBreakAck(@NotNull Vector3i blockPos, int blockState, DiggingAction action, boolean accepted) {
@@ -158,7 +173,11 @@ public class CompensatedWorld implements PacketWorld {
 
     private void applyBlockChanges(@NotNull List<@NotNull Vector3i> toApplyBlocks) {
         player.sendTransaction();
-        player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> toApplyBlocks.forEach(blockPos -> {
+        player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> revertPredictions(toApplyBlocks));
+    }
+
+    private void revertPredictions(@NotNull List<@NotNull Vector3i> toApplyBlocks) {
+        toApplyBlocks.forEach(blockPos -> {
             BlockPrediction predictionData = originalServerBlocks.get(blockPos.getSerializedPosition());
 
             // We are the last to care about this prediction, remove it to stop memory leak
@@ -167,7 +186,7 @@ public class CompensatedWorld implements PacketWorld {
                 originalServerBlocks.remove(blockPos.getSerializedPosition());
                 handleAck(blockPos, predictionData.getOriginalBlockId(), predictionData.getPlayerX(), predictionData.getPlayerY(), predictionData.getPlayerZ());
             }
-        }));
+        });
     }
 
     // Puts the server's block back, false if grim already had it
@@ -741,6 +760,14 @@ public class CompensatedWorld implements PacketWorld {
         return false;
     }
 
+    public void clearChunks() {
+        // A column inserted between release and clear would lose its shared references.
+        synchronized (chunks) {
+            ChunkSectionCache.releaseSharedSections(this);
+            chunks.clear();
+        }
+    }
+
     public void addToCache(Column chunk, int chunkX, int chunkZ, TileEntity[] tileEntities) {
         long chunkPosition = chunkPositionToLong(chunkX, chunkZ);
         player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
@@ -760,6 +787,20 @@ public class CompensatedWorld implements PacketWorld {
 
     public float getFluidLevelAt(int x, int y, int z) {
         return Math.max(getWaterFluidLevelAt(x, y, z), getLavaFluidLevelAt(x, y, z));
+    }
+
+    public Fluid getFluidAt(int x, int y, int z) {
+        WrappedBlockState block = getBlock(x, y, z);
+        boolean unifiedFluids = player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_26_4);
+        if (Materials.isWater(player.getClientVersion(), block)) {
+            return unifiedFluids || Materials.isWaterSource(player.getClientVersion(), block) ? Fluids.WATER : Fluids.FLOWING_WATER;
+        }
+
+        if (block.getType() == StateTypes.LAVA) {
+            return unifiedFluids || block.getLevel() == 0 ? Fluids.LAVA : Fluids.FLOWING_LAVA;
+        }
+
+        return Fluids.EMPTY;
     }
 
     public boolean isWaterSourceBlock(int x, int y, int z) {

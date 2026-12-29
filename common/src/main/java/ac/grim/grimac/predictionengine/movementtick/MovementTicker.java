@@ -1,6 +1,7 @@
 package ac.grim.grimac.predictionengine.movementtick;
 
 import ac.grim.grimac.player.GrimPlayer;
+import ac.grim.grimac.predictionengine.ElytraUncertainty;
 import ac.grim.grimac.predictionengine.EntityPushSimulator;
 import ac.grim.grimac.predictionengine.PlayerBaseTick;
 import ac.grim.grimac.predictionengine.blockeffects.PotentSulfurGeyser;
@@ -66,7 +67,15 @@ public class MovementTicker {
             playerBox.encompass(GetBoundingBox.getBoundingBoxFromPosAndSize(player, player.x, player.y, player.z, 0.6f, 1.8f).expand(player.getMovementThreshold()));
             playerBox.expand(0.2);
             // Lag-comp-widened probe: remember when a pushable entity was plausibly near (push-FP fix).
-            final SimpleCollisionBox playerBoxWide = playerBox.copy().expand(0.3);
+            // Use gliding hitbox height while gliding so flying overhead does not trigger ground-mob slack.
+            final SimpleCollisionBox playerBoxWide;
+            if (player.isGliding && player.wasGliding) {
+                SimpleCollisionBox glideBox = GetBoundingBox.getBoundingBoxFromPosAndSize(player, player.lastX, player.lastY, player.lastZ, 0.6f, 0.6f);
+                glideBox.encompass(GetBoundingBox.getBoundingBoxFromPosAndSize(player, player.x, player.y, player.z, 0.6f, 0.6f).expand(player.getMovementThreshold()));
+                playerBoxWide = glideBox.expand(0.5);
+            } else {
+                playerBoxWide = playerBox.copy().expand(0.3);
+            }
 
             final TeamHandler teamHandler = player.checkManager.get(TeamHandler.class);
             final EntityTeam playerTeam = teamHandler != null ? teamHandler.getPlayerTeam() : null;
@@ -74,7 +83,8 @@ public class MovementTicker {
                 // TODO actually handle entity collisions instead of this awfulness
                 SimpleCollisionBox entityBox = entity.getPossibleCollisionBoxes();
 
-                if (entity.isPushable() && playerBoxWide.isCollided(entityBox)
+                boolean isHardEntity = entity.isBoat || entity.getType() == EntityTypes.SHULKER || entity.isHappyGhast;
+                if (entity.isPushable() && !isHardEntity && playerBoxWide.isCollided(entityBox)
                         && (!serverSupported || EntityPredicates.canBePushedBy(teamHandler != null ? teamHandler.getEntityTeam(entity) : null, playerTeam))) {
                     player.uncertaintyHandler.lastPushableNear.reset();
                 }
@@ -155,7 +165,10 @@ public class MovementTicker {
     public void move(Vector3dm inputVel, Vector3dm collide) {
         if (player.stuckSpeedMultiplier.getX() < 0.99) {
             player.clientVelocity = new Vector3dm();
+            player.uncertaintyHandler.lastStuckSpeedMultiplier.reset();
         }
+
+        player.resetStuckSpeedMultiplier();
 
         double deltaX = player.clientVelocity.getX(), deltaY = player.clientVelocity.getY(), deltaZ = player.clientVelocity.getZ();
         final boolean xAxis;
@@ -206,8 +219,9 @@ public class MovementTicker {
         // This is how the player checks for fall damage
         // By running fluid pushing for the player
         final PacketEntity riding = player.compensatedEntities.self.getRiding();
-        // this needs to be looked at for 1.21.2+ (especially when riding entities, as Mojang has changed this logic a few times).
-        if (player.getClientVersion() != ClientVersion.V_1_21_4 && (!player.wasTouchingWater && (riding == null || (!riding.isBoat && !riding.isHappyGhast)))) {
+        // 1.21.4 never checks its own player for fall damage, and 26.4 no longer does this
+        if (player.getClientVersion() != ClientVersion.V_1_21_4 && player.getClientVersion().isOlderThan(ClientVersion.V_26_4)
+                && (!player.wasTouchingWater && (riding == null || (!riding.isBoat && !riding.isHappyGhast)))) {
             if (player.getClientVersion().isOlderThanOrEquals(ClientVersion.V_1_21_11)) {
                 PlayerBaseTick.updateInWaterStateAndDoWaterCurrentPushing(player);
             } else {
@@ -215,11 +229,13 @@ public class MovementTicker {
             }
         }
 
-        if (player.onGround) {
-            player.fallDistance = 0;
-        } else if (collide.getY() < 0) {
-            player.fallDistance -= collide.getY();
+        if (!player.onGround && collide.getY() < 0) {
             player.vehicleData.lastYd = collide.getY();
+        }
+
+        // 26.4 counts it after the block effects
+        if (player.getClientVersion().isOlderThan(ClientVersion.V_26_4)) {
+            Collisions.updateFallDistance(player, collide.getY());
         }
 
         if (xAxis) player.clientVelocity.setX(BlockProperties.getVelocityAfterHorizontalCollision(player, player.clientVelocity.getX()));
@@ -270,13 +286,6 @@ public class MovementTicker {
         if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_21_2)) {
             return;
         }
-
-        // Reset stuck speed so it can update
-        if (player.stuckSpeedMultiplier.getX() < 0.99) {
-            player.uncertaintyHandler.lastStuckSpeedMultiplier.reset();
-        }
-
-        player.resetStuckSpeedMultiplier();
 
         // 1.15 and older clients use the handleInsideBlocks method for lava
         if (player.getClientVersion().isOlderThan(ClientVersion.V_1_16))
@@ -369,6 +378,22 @@ public class MovementTicker {
         //
         // Also use magic value for gliding, as gliding isn't typical player movement
         if (zAxisCollision && xAxisCollision) {
+            if (player.isGliding) {
+                // Vanilla 1.14-1.18.1 only retains X momentum after an actual X wall collision,
+                // so slab/stair step-ups (which never zeroed X) must not grant +1.20 free acceleration.
+                if (player.horizontalCollision && player.clientVelocity.getX() == 0) {
+                    double lostX = Math.min(1.2, Math.abs(player.startTickClientVel.getX()));
+                    if (player.startTickClientVel.getX() > 0) {
+                        player.uncertaintyHandler.xPositiveUncertainty += lostX;
+                    } else if (player.startTickClientVel.getX() < 0) {
+                        player.uncertaintyHandler.xNegativeUncertainty -= lostX;
+                    }
+                    player.uncertaintyHandler.yNegativeUncertainty -= 0.05;
+                    player.uncertaintyHandler.yPositiveUncertainty += 0.05;
+                }
+                return;
+            }
+
             double playerSpeed = player.speed;
 
             if (player.wasTouchingWater) {
@@ -379,12 +404,6 @@ public class MovementTicker {
                 playerSpeed = swimSpeed;
             } else if (player.wasTouchingLava) {
                 playerSpeed = 0.02F;
-            } else if (player.isGliding) {
-                playerSpeed = 0.4;
-                // Horizontal movement affects vertical movement with elytra, hack around this.
-                // This can likely be reduced but whatever, I don't see this as too much of a problem
-                player.uncertaintyHandler.yNegativeUncertainty -= 0.05;
-                player.uncertaintyHandler.yPositiveUncertainty += 0.05;
             }
 
             player.uncertaintyHandler.xNegativeUncertainty -= playerSpeed * 3;
@@ -432,9 +451,16 @@ public class MovementTicker {
             return;
         }
 
+        // Bounce off the fall speed that was simulated. Lenience moves it towards the landing, which only says how far
+        // the player fell, so it can come out slower (head hit in a 2 high gap over slime, 0.03 of room on the landing tick)
+        VectorData preUncertainty = player.predictedVelocity.preUncertainty;
+        if (preUncertainty != null && preUncertainty.vector.getY() < currentY) {
+            currentY = preUncertainty.vector.getY();
+        }
+
         double restitution = blockRestitution;
         if (riding != null && !riding.isLivingEntity) {
-            restitution *= 0.8F;
+            restitution = player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_26_2) ? blockRestitution * 0.8F : blockRestitution * 0.8;
         }
 
         if (player.getClientVersion().isOlderThan(ClientVersion.V_26_2)) {
@@ -494,6 +520,8 @@ public class MovementTicker {
 
             player.friction = swimFriction; // Not vanilla, just useful for other grim stuff
             doWaterMove(swimSpeed, isFalling, swimFriction);
+            isFalling = player.preMoveY <= 0;
+            playerGravity = BlockProperties.getEffectiveGravity(player, player.preMoveY);
 
             player.isClimbing = Collisions.onClimbable(player, player.x, player.y, player.z);
 
@@ -510,6 +538,8 @@ public class MovementTicker {
                 player.friction = 0.5F; // Not vanilla, just useful for other grim stuff
 
                 doLavaMove();
+                isFalling = player.preMoveY <= 0;
+                playerGravity = BlockProperties.getEffectiveGravity(player, player.preMoveY);
 
                 // Lava movement changed in 1.16
                 if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_16) && player.getFluidHeight(FluidTag.LAVA) <= 0.4D) {
@@ -544,8 +574,7 @@ public class MovementTicker {
 
                     new PredictionEngineElytra().guessBestMovement(0, player);
                 }
-            } else if (player.wasGliding
-                    || player.uncertaintyHandler.lastGlidingChange.hasOccurredSince(4)) {
+            } else if (ElytraUncertainty.shouldUseDualState(player)) {
                 float blockFriction = BlockProperties.getFriction(player, player.mainSupportingBlockData, new Vector3d(player.lastX, player.lastY, player.lastZ));
                 player.friction = player.lastOnGround ? blockFriction * 0.91f : 0.91f;
 

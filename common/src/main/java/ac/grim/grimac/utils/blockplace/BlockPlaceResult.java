@@ -1,10 +1,12 @@
 package ac.grim.grimac.utils.blockplace;
 
 import ac.grim.grimac.events.packets.CheckManagerListener;
+import ac.grim.grimac.player.GrimPlayer;
 import ac.grim.grimac.utils.anticheat.update.BlockPlace;
 import ac.grim.grimac.utils.blockstate.helper.BlockFaceHelper;
 import ac.grim.grimac.utils.collisions.CollisionData;
 import ac.grim.grimac.utils.collisions.datatypes.CollisionBox;
+import ac.grim.grimac.utils.data.tags.SyncedTags;
 import ac.grim.grimac.utils.latency.CompensatedWorld;
 import ac.grim.grimac.utils.math.Vector3dm;
 import ac.grim.grimac.utils.nmsutil.Dripstone;
@@ -21,7 +23,6 @@ import com.github.retrooper.packetevents.protocol.world.states.defaulttags.ItemT
 import com.github.retrooper.packetevents.protocol.world.states.enums.*;
 import com.github.retrooper.packetevents.protocol.world.states.type.StateType;
 import com.github.retrooper.packetevents.protocol.world.states.type.StateTypes;
-import com.github.retrooper.packetevents.protocol.world.states.type.StateValue;
 import com.github.retrooper.packetevents.util.Vector3i;
 
 import java.util.*;
@@ -56,7 +57,8 @@ public enum BlockPlaceResult {
 
         WrappedBlockState below = place.getBelowState();
 
-        if (!BlockTags.ICE.contains(below.getType()) && below.getType() != StateTypes.BARRIER) {
+        boolean cannotSupportSnow = below.getType() == StateTypes.ICE || below.getType() == StateTypes.BARRIER || below.getType() == StateTypes.PACKED_ICE && player.getClientVersion().isOlderThan(ClientVersion.V_26_4);
+        if (!cannotSupportSnow) {
             boolean set = false;
             if (below.getType() != StateTypes.HONEY_BLOCK && below.getType() != StateTypes.SOUL_SAND) {
                 if (place.isFullFace(BlockFace.DOWN)) { // Vanilla also checks for 8 layers of snow but that's redundant...
@@ -158,7 +160,7 @@ public enum BlockPlaceResult {
         WrappedBlockState amethyst = place.material.createBlockState(CompensatedWorld.blockVersion);
         amethyst.setFacing(place.getFace());
         if (place.isFullFace(place.getFace().getOppositeFace())) place.set(amethyst);
-    }, ItemTypes.AMETHYST_CLUSTER, ItemTypes.SMALL_AMETHYST_BUD, ItemTypes.MEDIUM_AMETHYST_BUD, ItemTypes.LARGE_AMETHYST_BUD),
+    }, ItemTypes.AMETHYST_CLUSTER, ItemTypes.SMALL_AMETHYST_BUD, ItemTypes.MEDIUM_AMETHYST_BUD, ItemTypes.LARGE_AMETHYST_BUD, ItemTypes.ICE_CRYSTAL),
 
     BAMBOO((player, place) -> {
         Vector3i clicked = place.position;
@@ -320,7 +322,7 @@ public enum BlockPlaceResult {
         WrappedBlockState typePlacingOn = place.getDirectionalState(primaryDir.getOppositeFace()); // Block we are placing on
 
         // Check to see if we can place on the block or there is dripstone on the block that we are placing on also pointing upwards
-        boolean primarySameType = typePlacingOn.hasProperty(StateValue.VERTICAL_DIRECTION) && typePlacingOn.getVerticalDirection().name().equals(primaryDir.name());
+        boolean primarySameType = Dripstone.canConnect(player, place.getMaterial(), typePlacingOn, primaryDir);
         boolean primaryValid = place.isFullFace(primaryDir.getOppositeFace()) || primarySameType;
 
         // Try to use the opposite direction, just to see if switching directions makes it valid.
@@ -328,7 +330,7 @@ public enum BlockPlaceResult {
             BlockFace secondaryDirection = primaryDir.getOppositeFace(); // See if placing it DOWNWARDS is valid
             WrappedBlockState secondaryType = place.getDirectionalState(secondaryDirection.getOppositeFace()); // Get the block above us
             // Check if the dripstone above us is also facing downwards
-            boolean secondarySameType = secondaryType.hasProperty(StateValue.VERTICAL_DIRECTION) && secondaryType.getVerticalDirection().name().equals(primaryDir.name());
+            boolean secondarySameType = Dripstone.canConnect(player, place.getMaterial(), secondaryType, secondaryDirection);
 
             primaryDir = secondaryDirection;
             // Update block survivability
@@ -353,7 +355,7 @@ public enum BlockPlaceResult {
         Dripstone.update(player, toPlace, placedPos.getX(), placedPos.getY(), placedPos.getZ(), place.isSecondaryUse());
 
         place.set(toPlace);
-    }, ItemTypes.POINTED_DRIPSTONE, ItemTypes.SULFUR_SPIKE),
+    }, ItemTypes.POINTED_DRIPSTONE, ItemTypes.SULFUR_SPIKE, ItemTypes.ICICLE),
 
     CACTUS((player, place) -> {
         for (BlockFace face : BlockPlace.BY_2D) {
@@ -523,7 +525,7 @@ public enum BlockPlaceResult {
 
     WATERLILY((player, place) -> {
         WrappedBlockState below = place.getDirectionalState(BlockFace.DOWN);
-        if (!place.isInLiquid() && (Materials.isWater(player.getClientVersion(), below) || place.isOn(StateTypes.ICE, StateTypes.FROSTED_ICE))) {
+        if (!place.isInLiquid() && (Materials.isWater(player.getClientVersion(), below) || player.tagManager.block(SyncedTags.SUPPORTS_LILY_PAD).contains(below.getType()))) {
             place.set();
         }
     }, ItemTypes.LILY_PAD),
@@ -1016,17 +1018,14 @@ public enum BlockPlaceResult {
                 }
             }
             if (i == 7) return; // Cancel block place
-        } // else, cancel if the scaffolding is exactly 7 away, grim doesn't handle this edge case yet.
+        } else if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_14) && getScaffoldingDistance(player, place) == 7) {
+            return; // Nothing holds it there, the client doesn't place it
+        }
 
-
-        // A scaffolding has a distance of 0 IFF it is placed above a sturdy face
-        // Else it has a distance greater than 0
-        boolean sturdyBelow = place.isFullFace(BlockFace.DOWN);
-        boolean isBelowScaffolding = place.getBelowMaterial() == StateTypes.SCAFFOLDING;
-        boolean isBottom = !sturdyBelow && !isBelowScaffolding;
-
+        final int distance = getScaffoldingDistance(player, place);
         WrappedBlockState scaffolding = StateTypes.SCAFFOLDING.createBlockState(CompensatedWorld.blockVersion);
-        scaffolding.setBottom(isBottom);
+        scaffolding.setDistance(distance);
+        scaffolding.setBottom(distance > 0 && place.getBelowMaterial() != StateTypes.SCAFFOLDING);
 
         place.set(scaffolding);
     }, ItemTypes.SCAFFOLDING),
@@ -1151,6 +1150,25 @@ public enum BlockPlaceResult {
 
         this.data = data;
         this.materials = types.toArray(new ItemType[0]);
+    }
+
+    // How far it is from something that holds it up. It's 0 IFF it's above a sturdy face, and 7 is too far
+    private static int getScaffoldingDistance(GrimPlayer player, BlockPlace place) {
+        final WrappedBlockState below = place.getBelowState();
+        int distance = 7;
+        if (below.getType() == StateTypes.SCAFFOLDING) {
+            distance = below.getDistance();
+        } else if (place.isFullFace(BlockFace.DOWN) || player.getClientVersion().isOlderThan(ClientVersion.V_1_16) && BlockTags.LEAVES.contains(below.getType())) {
+            return 0; // 1.14 and 1.15 clients work out what's sturdy before they know which blocks are leaves
+        }
+
+        for (BlockFace face : BlockPlace.BY_2D) {
+            final WrappedBlockState side = place.getDirectionalState(face);
+            if (side.getType() == StateTypes.SCAFFOLDING) {
+                distance = Math.min(distance, side.getDistance() + 1);
+            }
+        }
+        return distance;
     }
 
     public static BlockPlaceFactory getMaterialData(ItemType placed) {

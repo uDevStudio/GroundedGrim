@@ -1,6 +1,7 @@
 package ac.grim.grimac.predictionengine.predictions;
 
 import ac.grim.grimac.player.GrimPlayer;
+import ac.grim.grimac.predictionengine.ElytraUncertainty;
 import ac.grim.grimac.utils.data.IndexedVector3d;
 import ac.grim.grimac.utils.data.VectorData;
 import ac.grim.grimac.utils.math.GrimMath;
@@ -12,7 +13,6 @@ import com.github.retrooper.packetevents.protocol.attribute.Attributes;
 import com.github.retrooper.packetevents.protocol.player.ClientVersion;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -43,7 +43,9 @@ public class PredictionEngineElytra extends PredictionEngine {
         // However, this is wrong with elytra movement because players can control vertical movement after gravity is calculated
         // Yeah, slow falling needs a refactor in grim.
         double recalculatedGravity = player.compensatedEntities.self.getAttributeValue(Attributes.GRAVITY);
-        if (player.clientVelocity.getY() <= 0 && player.compensatedEntities.getSlowFallingAmplifier().isPresent()) {
+        // Vanilla decides this on the velocity the tick starts from, which is this vector and not always clientVelocity:
+        // a firework that may or may not have ticked starts the tick from another one
+        if (vector.getY() <= 0 && player.compensatedEntities.getSlowFallingAmplifier().isPresent()) {
             recalculatedGravity = player.getClientVersion().isOlderThan(ClientVersion.V_1_20_5) ? 0.01 : Math.min(recalculatedGravity, 0.01);
         }
 
@@ -70,102 +72,47 @@ public class PredictionEngineElytra extends PredictionEngine {
         return vector;
     }
 
-    /**
-     * Applies the vanilla firework boost formula for a single rocket.
-     * From FireworkRocketEntity.tick() (1.21 decompile):
-     *   vel += look * 0.1 + (look * 1.5 - vel) * 0.5
-     * Equivalent to: vel_new = vel * 0.5 + look * 0.85
-     */
-    public static void applyFireworkBoost(Vector3dm velocity, Vector3dm look) {
-        velocity.setX(velocity.getX() * 0.5 + look.getX() * 0.85);
-        velocity.setY(velocity.getY() * 0.5 + look.getY() * 0.85);
-        velocity.setZ(velocity.getZ() * 0.5 + look.getZ() * 0.85);
-    }
+    // Cap simulated rockets: 12 saturates 0.5^n convergence, and non-gliding transitions cap to 1-2.
+    public static final int MAX_SIMULATED_FIREWORKS = 12;
 
-    // When server has no glider, server can only realistically apply a single boost before its
-    // own stopFallFlying triggers. In the toggle window we allow up to 2 to cover swap-in-flight
-    // legit cases (1 just-fired + 1 still active), but never raw — otherwise N-rocket brute
-    // forcing in the transition window grants ~0.85*N m/tick burst tolerance per tick.
-    // Shared by the water engines, which also keep the glide flag (and thus the boost) underwater.
     public static int cappedFireworksForBoost(GrimPlayer player) {
         int rawMaxFireworks = player.fireworks.getMaxFireworksAppliedPossible();
         if (!player.isGliding && !player.canGlide()) {
-            int cap = player.uncertaintyHandler.lastGlidingChange.hasOccurredSince(4) ? 2 : 1;
+            int cap = ElytraUncertainty.shouldUseDualState(player) ? 2 : 1;
             return Math.min(cap, rawMaxFireworks);
         }
-        return rawMaxFireworks;
-    }
-
-    static Set<VectorData> withFireworkBoosts(GrimPlayer player, Set<VectorData> possibleVectors) {
-        if (!player.isGliding && !player.wasGliding) return possibleVectors;
-        int maxRockets = cappedFireworksForBoost(player);
-        if (maxRockets == 0) return possibleVectors;
-
-        Vector3dm[] looks = {ReachUtils.getLook(player, player.yaw, player.pitch), ReachUtils.getLook(player, player.lastYaw, player.lastPitch)};
-        Set<VectorData> expanded = new HashSet<>(possibleVectors);
-        for (VectorData base : possibleVectors) {
-            for (int n = 1; n <= maxRockets; n++) {
-                for (Vector3dm look : looks) {
-                    Vector3dm boosted = base.vector.clone();
-                    for (int i = 0; i < n; i++) applyFireworkBoost(boosted, look);
-                    expanded.add(base.returnNewModified(boosted, VectorData.VectorType.Firework));
-                }
-            }
-        }
-        return expanded;
+        return Math.min(rawMaxFireworks, MAX_SIMULATED_FIREWORKS);
     }
 
     @Override
     public List<VectorData> applyInputsToVelocityPossibilities(GrimPlayer player, Set<VectorData> possibleVectors, float speed) {
         List<VectorData> results = new ArrayList<>();
 
-        int maxFireworks = cappedFireworksForBoost(player);
-        boolean hasFireworks = maxFireworks > 0 && (player.isGliding || player.wasGliding
-                || player.uncertaintyHandler.lastGlidingChange.hasOccurredSince(4));
         // We must bruteforce Optifine ShitMath
         for (int shitmath = 0; shitmath <= 1; shitmath++, player.trigHandler.toggleShitMath()) {
             Vector3dm currentLook = ReachUtils.getLook(player, player.yaw, player.pitch);
-            Vector3dm lastLook = hasFireworks ? ReachUtils.getLook(player, player.lastYaw, player.lastPitch) : null;
-            Vector3dm[] fireworkLooks = hasFireworks ? new Vector3dm[]{currentLook, lastLook} : null;
 
             for (VectorData data : possibleVectors) {
-                addElytraResult(results, player, data, data.vector.clone(), currentLook, VectorData.VectorType.InputResult);
-                if (hasFireworks) {
-                    for (int numRockets = 1; numRockets <= maxFireworks; numRockets++) {
-                        for (Vector3dm fireworkLook : fireworkLooks) {
-                            Vector3dm boosted = data.vector.clone();
-                            for (int i = 0; i < numRockets; i++) {
-                                applyFireworkBoost(boosted, fireworkLook);
-                            }
-                            addElytraResult(results, player, data, boosted, currentLook, VectorData.VectorType.Firework);
-                        }
+                VectorData result = data.returnNewModified(getElytraMovement(player, data.vector.clone(), currentLook), VectorData.VectorType.InputResult);
+                result.input = ZERO_INPUT;
+
+                if (player.uncertaintyHandler.shouldSimulateStuckSpeed) {
+                    // only simulate no stuck speed if player is leaving
+                    if (player.uncertaintyHandler.minimumStuckSpeedMultiplierMask == 0 || !player.isForceStuckSpeed())
+                        addStuckSpeedResult(results, result, null);
+                    addStuckSpeedResult(results, result, player.stuckSpeedMultiplier);
+                    addPossibleStuckSpeedResults(player, results, result);
+                } else {
+                    for (int applyStuckSpeed = 1; applyStuckSpeed >= 0; applyStuckSpeed--) {
+                        if (applyStuckSpeed == 0 && player.isForceStuckSpeed()) break;
+
+                        addStuckSpeedResult(results, result, applyStuckSpeed != 0 ? player.stuckSpeedMultiplier : null);
                     }
                 }
             }
         }
 
         return results;
-    }
-
-    // Fork: one elytra candidate (optionally firework-boosted) routed through upstream's stuck-speed dispatch.
-    private void addElytraResult(List<VectorData> results, GrimPlayer player,
-                                 VectorData data, Vector3dm inputVelocity, Vector3dm lookVector, VectorData.VectorType type) {
-        VectorData result = data.returnNewModified(getElytraMovement(player, inputVelocity, lookVector), type);
-        result.input = ZERO_INPUT;
-
-        if (player.uncertaintyHandler.shouldSimulateStuckSpeed) {
-            // only simulate no stuck speed if player is leaving
-            if (player.uncertaintyHandler.stuckSpeedMultiplierMask == 0 || !player.isForceStuckSpeed())
-                addStuckSpeedResult(results, result, null);
-            addStuckSpeedResult(results, result, player.stuckSpeedMultiplier);
-            addPossibleStuckSpeedResults(player, results, result);
-        } else {
-            for (int applyStuckSpeed = 1; applyStuckSpeed >= 0; applyStuckSpeed--) {
-                if (applyStuckSpeed == 0 && player.isForceStuckSpeed()) break;
-
-                addStuckSpeedResult(results, result, applyStuckSpeed != 0 ? player.stuckSpeedMultiplier : null);
-            }
-        }
     }
 
     private void addPossibleStuckSpeedResults(GrimPlayer player, List<VectorData> results, VectorData result) {

@@ -2,7 +2,9 @@ package ac.grim.grimac.predictionengine.predictions;
 
 import ac.grim.grimac.player.GrimPlayer;
 import ac.grim.grimac.predictionengine.BlockPush;
+import ac.grim.grimac.predictionengine.ElytraUncertainty;
 import ac.grim.grimac.predictionengine.EntityPushSimulator;
+import ac.grim.grimac.predictionengine.LandingUncertainty;
 import ac.grim.grimac.predictionengine.SneakingEstimator;
 import ac.grim.grimac.predictionengine.UncertaintyHandler;
 import ac.grim.grimac.predictionengine.movementtick.MovementTickerPlayer;
@@ -13,12 +15,14 @@ import ac.grim.grimac.utils.data.IndexedVector3d;
 import ac.grim.grimac.utils.data.KnownInput;
 import ac.grim.grimac.utils.data.Triple;
 import ac.grim.grimac.utils.data.VectorData;
+import ac.grim.grimac.utils.latency.CompensatedFireworks;
 import ac.grim.grimac.utils.math.Vector3dm;
 import ac.grim.grimac.utils.math.VectorUtils;
 import ac.grim.grimac.utils.nmsutil.BlockProperties;
 import ac.grim.grimac.utils.nmsutil.Collisions;
 import ac.grim.grimac.utils.nmsutil.GetBoundingBox;
 import ac.grim.grimac.utils.nmsutil.JumpPower;
+import ac.grim.grimac.utils.nmsutil.ReachUtils;
 import ac.grim.grimac.utils.nmsutil.Riptide;
 import ac.grim.grimac.utils.nmsutil.StuckSpeed;
 import com.github.retrooper.packetevents.protocol.attribute.Attributes;
@@ -74,6 +78,11 @@ public class PredictionEngine {
 
         // Client velocity - before collision and carried into the next tick
         // Predicted velocity - after collision and not carried into the next tick
+        player.preMoveY = beforeCollisionMovement.getY();
+        // Stopped by a ceiling the start got lowered to 0, but the client was still going up
+        if (player.pointThreeEstimator.isHeadHitter() && player.actualMovement.getY() == 0) {
+            player.preMoveY = player.predictedVelocity.preUncertainty.vector.getY();
+        }
         new MovementTickerPlayer(player).move(beforeCollisionMovement, player.predictedVelocity.vector);
         endOfTick(player, player.gravity);
     }
@@ -82,7 +91,7 @@ public class PredictionEngine {
         // Computers are actually really fast at sorting, I don't see sorting as a problem
         possibleVelocities.sort((a, b) -> sortVectorData(a, b, player));
 
-        player.checkManager.get(SneakingEstimator.class).storePossibleVelocities(possibleVelocities);
+        player.checkManager.get(SneakingEstimator.class).storePossibleVelocities(possibleVelocities, speed);
 
         double bestInput = Double.MAX_VALUE;
 
@@ -100,7 +109,9 @@ public class PredictionEngine {
 
         player.skippedTickInActualMovement = false;
 
+        NoSlowPredictionAnalyzer noSlowAnalyzer = NoSlowPredictionAnalyzer.createIfActive(this, player, speed, originalClientVel);
         float stepUpHeight = player.getMaxUpStep();
+        boolean bestCandidateDidStep = false;
         for (VectorData clientVelAfterInput : possibleVelocities) {
             Vector3dm primaryPushMovement = handleStartingVelocityUncertainty(player, clientVelAfterInput, player.actualMovement);
             player.uncertaintyHandler.stashBoxTerms(clientVelAfterInput.vector, primaryPushMovement);
@@ -108,7 +119,10 @@ public class PredictionEngine {
             Vector3dm bestTheoreticalCollisionResult = VectorUtils.cutBoxToVector(player.actualMovement, new SimpleCollisionBox(0, Math.min(0, primaryPushMovement.getY()), 0, primaryPushMovement.getX(), Math.max(stepUpHeight, primaryPushMovement.getY()), primaryPushMovement.getZ()).sort());
             // Check if this vector could ever possible beat the last vector in terms of accuracy
             // This is quite a good optimization :)
-            if (bestTheoreticalCollisionResult.distanceSquared(player.actualMovement) > bestInput && !clientVelAfterInput.isKnockback() && !clientVelAfterInput.isExplosion()) {
+            if (bestTheoreticalCollisionResult.distanceSquared(player.actualMovement) > bestInput
+                    && !clientVelAfterInput.isKnockback()
+                    && !clientVelAfterInput.isExplosion()
+                    && (noSlowAnalyzer == null || !noSlowAnalyzer.couldImprove(clientVelAfterInput, bestTheoreticalCollisionResult, player.actualMovement))) {
                 continue;
             }
 
@@ -119,7 +133,9 @@ public class PredictionEngine {
             }
 
             // Returns pair of primary push movement, and then outputvel
+            player.uncertaintyHandler.isStepMovement = false;
             Triple<Vector3dm, Vector3dm, Vector3dm> output = doSeekingWallCollisions(player, primaryPushMovement, originalClientVel, clientVelAfterInput);
+            boolean candidateStepped = player.uncertaintyHandler.isStepMovement;
             primaryPushMovement = output.first();
             Vector3dm realPrimaryPushMovement = output.third();
             Vector3dm outputVel = clampMovementToHardBorder(player, output.second());
@@ -131,9 +147,8 @@ public class PredictionEngine {
                 player.skippedTickInActualMovement = true;
             }
 
-            boolean checkNoSlow = player.packetStateData.isSlowedByUsingItem() && !clientVelAfterInput.isFlipItem();
             double reducedOffset = 0;
-            if (clientVelAfterInput.isKnockback() || clientVelAfterInput.isExplosion() || checkNoSlow) {
+            if (clientVelAfterInput.isKnockback() || clientVelAfterInput.isExplosion()) {
                 reducedOffset = player.uncertaintyHandler.reduceOffset(Math.sqrt(resultAccuracy));
             }
 
@@ -160,11 +175,8 @@ public class PredictionEngine {
                 }
             }
 
-            // Whatever, if someone uses phase or something they will get caught by everything else...
-            // Unlike knockback/explosions, there is no reason to force collisions to run to check it.
-            // As not flipping item is preferred... it gets ran before any other options
-            if (checkNoSlow) {
-                player.checkManager.getNoSlow().handlePredictionAnalysis(reducedOffset);
+            if (noSlowAnalyzer != null) {
+                noSlowAnalyzer.consider(clientVelAfterInput, outputVel, realPrimaryPushMovement, player.actualMovement);
             }
 
             if (player.checkManager.getKnockbackHandler().shouldIgnoreForPrediction(clientVelAfterInput) ||
@@ -178,8 +190,10 @@ public class PredictionEngine {
                 player.uncertaintyHandler.commitBoxTerms();
                 beforeCollisionMovement = primaryPushMovement;
                 realBeforeCollisionMovement = realPrimaryPushMovement;
+                bestCandidateDidStep = candidateStepped;
 
                 // We basically want to avoid falsing ground spoof, try to find a vector that works
+                player.uncertaintyHandler.isStepMovement = candidateStepped;
                 if (player.wouldCollisionResultFlagGroundSpoof(primaryPushMovement.getY(), bestCollisionVel.vector.getY()))
                     resultAccuracy += 0.0001 * 0.0001;
 
@@ -187,7 +201,10 @@ public class PredictionEngine {
             }
 
             // Close enough, there's no reason to continue our predictions (if either kb or explosion will flag, continue searching)
-            if (bestInput < 1e-5 * 1e-5 && !player.checkManager.getKnockbackHandler().wouldFlag() && !player.checkManager.getExplosionHandler().wouldFlag()) {
+            if (bestInput < 1e-5 * 1e-5
+                    && !player.checkManager.getKnockbackHandler().wouldFlag()
+                    && !player.checkManager.getExplosionHandler().wouldFlag()
+                    && (noSlowAnalyzer == null || !noSlowAnalyzer.shouldKeepSearching(bestCollisionVel))) {
                 break;
             }
         }
@@ -196,8 +213,13 @@ public class PredictionEngine {
         Objects.requireNonNull(beforeCollisionMovement, "beforeCollisionMovement");
         Objects.requireNonNull(realBeforeCollisionMovement, "realBeforeCollisionMovement");
 
+        if (noSlowAnalyzer != null) {
+            noSlowAnalyzer.finish(bestCollisionVel, originalBB, pointThreeThanksMojang);
+        }
+
         player.clientVelocity = realBeforeCollisionMovement.clone();
         player.predictedVelocity = bestCollisionVel; // Set predicted vel to get the vector types later in the move method
+        player.uncertaintyHandler.isStepMovement = bestCandidateDidStep;
         player.stuckSpeedMultiplier = bestCollisionVel.stuckSpeedMultiplier;
         player.boundingBox = originalBB;
 
@@ -209,7 +231,7 @@ public class PredictionEngine {
         return beforeCollisionMovement;
     }
 
-    private Triple<Vector3dm, Vector3dm, Vector3dm> doSeekingWallCollisions(GrimPlayer player, Vector3dm primaryPushMovement, Vector3dm originalClientVel, VectorData clientVelAfterInput) {
+    Triple<Vector3dm, Vector3dm, Vector3dm> doSeekingWallCollisions(GrimPlayer player, Vector3dm primaryPushMovement, Vector3dm originalClientVel, VectorData clientVelAfterInput) {
         boolean vehicleKB = player.inVehicle() && clientVelAfterInput.isKnockback() && clientVelAfterInput.vector.getY() == 0;
         // Extra collision epsilon required for vehicles to be accurate
         double xAdditional = Math.signum(primaryPushMovement.getX()) * SimpleCollisionBox.COLLISION_EPSILON;
@@ -247,7 +269,10 @@ public class PredictionEngine {
 
     // 0.03 has some quite bad interactions with velocity + explosions (one extremely stupid line of code... thanks mojang)
     private void addZeroPointThreeToPossibilities(float speed, GrimPlayer player, List<VectorData> possibleVelocities) {
-        if ((player.isGliding && player.wasGliding) && player.clientVelocity.length() >= player.getMovementThreshold()) {
+        double threshold = player.getMovementThreshold();
+        if (((player.isGliding && player.clientVelocity.length() >= threshold)
+                || (player.wasGliding && player.clientVelocity.length() >= threshold * 2))
+                && !player.uncertaintyHandler.wasAffectedByStuckSpeed()) {
             return;
         }
 
@@ -290,7 +315,7 @@ public class PredictionEngine {
 
             // Calculate the Y velocity after friction
             Vector3dm hackyClimbVector = new Vector3dm(0, 0.2, 0);
-            PredictionEngineNormal.staticVectorEndOfTick(player, hackyClimbVector);
+            PredictionEngineNormal.staticVectorEndOfTick(player, hackyClimbVector, player.clientVelocity.getY());
 
             pointThreePossibilities.add(new VectorData(hackyClimbVector, VectorData.VectorType.ZeroPointZeroThree));
         }
@@ -304,6 +329,8 @@ public class PredictionEngine {
             Vector3dm riptideAddition = Riptide.getRiptideVelocity(player);
             pointThreePossibilities.add(new VectorData(player.clientVelocity.clone().add(riptideAddition), new VectorData(new Vector3dm(), VectorData.VectorType.ZeroPointZeroThree), VectorData.VectorType.Trident));
         }
+
+        addFireworksToPossibilities(player, pointThreePossibilities);
 
         possibleVelocities.addAll(applyInputsToVelocityPossibilities(player, pointThreePossibilities, speed));
     }
@@ -339,12 +366,17 @@ public class PredictionEngine {
     public Set<VectorData> fetchPossibleStartTickVectors(GrimPlayer player) {
         // Swim hop, riptide bounce, climbing, slime block bounces, knockback
         Set<VectorData> velocities = player.getPossibleVelocities();
+        addHiddenStuckResetToPossibilities(player, velocities);
         // Packet stuff is done first
         addExplosionToPossibilities(player, velocities);
 
         if (player.packetStateData.tryingToRiptide) {
             Vector3dm riptideAddition = Riptide.getRiptideVelocity(player);
             velocities.add(new VectorData(player.clientVelocity.clone().add(riptideAddition), VectorData.VectorType.Trident));
+        }
+
+        if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_14) && player.getClientVersion().isOlderThanOrEquals(ClientVersion.V_1_16_4)) {
+            addFireworksToPossibilities(player, velocities);
         }
 
         // Fluid pushing is done BEFORE 0.003
@@ -383,6 +415,53 @@ public class PredictionEngine {
         }
         velocities.clear();
         velocities.addAll(pushed);
+    }
+
+    // Stuck speed resets velocity to zero. If that happened in a hidden 0.03 tick, the player starts this tick
+    // from zero velocity after one or two ticks of gravity instead of the velocity we simulated
+    private void addHiddenStuckResetToPossibilities(GrimPlayer player, Set<VectorData> velocities) {
+        if (!player.uncertaintyHandler.couldHaveHiddenStuckReset) return;
+
+        Vector3dm reset = new Vector3dm();
+        for (int ticks = 0; ticks < 2; ticks++) {
+            PredictionEngineNormal.staticVectorEndOfTick(player, reset);
+            velocities.add(new VectorData(reset.clone(), VectorData.VectorType.Lenience));
+        }
+    }
+
+    private void addFireworksToPossibilities(GrimPlayer player, Set<VectorData> velocities) {
+        int maxFireworks = PredictionEngineElytra.cappedFireworksForBoost(player);
+        if (maxFireworks == 0 || (!player.isGliding && !player.wasGliding)) return;
+
+        float[] yaws = new float[3];
+        int yawCount = 0;
+        yaws[yawCount++] = player.yaw;
+        if (player.lastYaw != player.yaw) yaws[yawCount++] = player.lastYaw;
+        if (player.fireworks.lastTickYaw != player.yaw && player.fireworks.lastTickYaw != player.lastYaw) {
+            yaws[yawCount++] = player.fireworks.lastTickYaw;
+        }
+
+        float[] pitches = new float[2];
+        int pitchCount = 0;
+        pitches[pitchCount++] = player.pitch;
+        if (player.lastPitch != player.pitch) pitches[pitchCount++] = player.lastPitch;
+
+        Set<VectorData> unboosted = new HashSet<>(velocities);
+        for (int shitmath = 0; shitmath <= 1; shitmath++, player.trigHandler.toggleShitMath()) {
+            for (int y = 0; y < yawCount; y++) {
+                for (int p = 0; p < pitchCount; p++) {
+                    Vector3dm look = ReachUtils.getLook(player, yaws[y], pitches[p]);
+                    for (VectorData data : unboosted) {
+                        // Do not re-boost vectors already generated by CompensatedFireworks.onPredictionComplete.
+                        if (data.isFireworkBoost()) continue;
+                        Vector3dm velocity = data.vector.clone();
+                        for (int i = 0; i < maxFireworks; i++) {
+                            velocities.add(data.returnNewModified(CompensatedFireworks.boost(velocity, look).clone(), VectorData.VectorType.Firework));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private void addNonEffectiveAI(GrimPlayer player, Set<VectorData> data) {
@@ -531,6 +610,17 @@ public class PredictionEngine {
         return Double.compare(a.vector.distanceSquared(player.actualMovement), b.vector.distanceSquared(player.actualMovement));
     }
 
+    private static Vector3dm carriedVelocity(VectorData data) {
+        for (VectorData d = data; d != null; d = d.lastVector) {
+            if (d.vectorType != VectorData.VectorType.InputResult) continue;
+            // The jump and its sprint boost come after the slime, so they aren't slowed
+            VectorData carried = d.lastVector;
+            while (carried != null && carried.vectorType == VectorData.VectorType.Jump) carried = carried.lastVector;
+            return carried == null ? null : carried.vector;
+        }
+        return null;
+    }
+
     public Vector3dm handleStartingVelocityUncertainty(GrimPlayer player, VectorData vector, Vector3dm targetVec) {
         double avgColliding = Collections.max(player.uncertaintyHandler.collidingEntities);
 
@@ -552,11 +642,6 @@ public class PredictionEngine {
             terms[UncertaintyHandler.TERM_LAST_OFFSET] = player.uncertaintyHandler.lastHorizontalOffset;
             additionHorizontal += player.uncertaintyHandler.lastHorizontalOffset;
             additionVertical += player.uncertaintyHandler.lastVerticalOffset;
-        }
-
-        VectorData originalVec = vector;
-        while (originalVec.lastVector != null) {
-            originalVec = originalVec.lastVector;
         }
 
         // "temporary" workaround for when player toggles flight
@@ -581,33 +666,16 @@ public class PredictionEngine {
             bonusY += scaledTolerance;
         }
 
-        // Mace + wind-charge launch can push Y impulse to ~+1.5 m/tick on the same tick
-        // a START_FALL_FLYING fires. Bonus only on first 3 ticks of the toggle so spam-toggle
-        // cannot keep this window open continuously.
-        if (player.isGliding && (player.onGround || player.lastOnGround || player.verticalCollision)
-                && player.uncertaintyHandler.lastGlidingChange.hasOccurredSince(2)) {
-            terms[UncertaintyHandler.TERM_GLIDE_LAUNCH] = 0.45;
-            additionHorizontal += Math.min(0.3, player.clientVelocity.length() * 0.15);
-            bonusY += 0.45;
-        }
-
-        if (player.uncertaintyHandler.lastGlidingChange.hasOccurredSince(4)) {
-            double decay = 1.0 - player.uncertaintyHandler.lastGlidingChange.getTicksSince() / 5.0;
-            terms[UncertaintyHandler.TERM_GLIDE_TOGGLE] = 0.20 * decay;
-            additionHorizontal += 0.10 * decay;
-            bonusY += 0.20 * decay;
-        }
-
         boolean isElytraFlight = player.isGliding && player.wasGliding;
+        boolean isElytraCandidate = ElytraUncertainty.isElytraCandidate(isElytraFlight, vector);
 
-        if (player.uncertaintyHandler.lastHardCollidingLerpingEntity.hasOccurredSince(2)) {
-            double entityUncertainty = isElytraFlight ? 0.03 : 0.1;
-            terms[UncertaintyHandler.TERM_HARD_ENTITY] = entityUncertainty;
-            additionHorizontal += entityUncertainty;
-            bonusY += entityUncertainty;
+        if (!isElytraCandidate && player.uncertaintyHandler.lastHardCollidingLerpingEntity.hasOccurredSince(2)) {
+            terms[UncertaintyHandler.TERM_HARD_ENTITY] = 0.1;
+            additionHorizontal += 0.1;
+            bonusY += 0.1;
         }
 
-        if (!isElytraFlight && (pistonX != 0 || pistonY != 0 || pistonZ != 0)) {
+        if (!isElytraCandidate && (pistonX != 0 || pistonY != 0 || pistonZ != 0)) {
             terms[UncertaintyHandler.TERM_PISTON] = 0.1;
             additionHorizontal += 0.1;
             bonusY += 0.1;
@@ -617,7 +685,7 @@ public class PredictionEngine {
         // below it and zeroes it (box is zero here) - tolerate one clamp-width when knockback is pending (the
         // cause, incl. a distant attacker where no entity is near) or a pushable entity is near. Bounded, non-
         // compounding, server-gated, no fly/step.
-        if (!isElytraFlight && (player.likelyKB != null || player.firstBreadKB != null
+        if (!isElytraCandidate && (player.likelyKB != null || player.firstBreadKB != null
                 || player.uncertaintyHandler.lastPushableNear.hasOccurredSince(20))) {
             terms[UncertaintyHandler.TERM_KB_RESYNC] = 0.003;
             bonusY += 0.003;
@@ -638,6 +706,11 @@ public class PredictionEngine {
         Vector3dm min = new Vector3dm(player.uncertaintyHandler.xNegativeUncertainty - additionHorizontal, -bonusY + player.uncertaintyHandler.yNegativeUncertainty, player.uncertaintyHandler.zNegativeUncertainty - additionHorizontal);
         Vector3dm max = new Vector3dm(player.uncertaintyHandler.xPositiveUncertainty + additionHorizontal, bonusY + player.uncertaintyHandler.yPositiveUncertainty, player.uncertaintyHandler.zPositiveUncertainty + additionHorizontal);
 
+        // Stuck speed resets velocity every tick, so hidden ticks only move by scaled gravity
+        if (player.uncertaintyHandler.isCertainlyStuckVertically(vector) && !player.lastOnGround && !player.uncertaintyHandler.onGroundUncertain && !player.uncertaintyHandler.lastPacketWasGroundPacket) {
+            uncertainty.setY(0);
+        }
+
         Vector3dm minVector;
         Vector3dm maxVector;
         if (useLegacyPushUncertainty) {
@@ -649,14 +722,18 @@ public class PredictionEngine {
             EntityPushSimulator.PushRange push = player.uncertaintyHandler.pushRange;
             double residual = Math.min(avgColliding * 0.08, 0.025);
             // floor at the vanilla per-axis push cap when a pushable entity was recently near (lag-comp overlap misses at high ping)
-            if (player.uncertaintyHandler.lastPushableNear.hasOccurredSince(3)) residual = Math.max(residual, 0.05);
+            if (!isElytraCandidate && player.uncertaintyHandler.lastPushableNear.hasOccurredSince(3)) {
+                residual = Math.max(residual, 0.05);
+            }
             terms[UncertaintyHandler.TERM_ENTITY_PUSH] = Math.max(
                     Math.max(residual, push.maxX), Math.max(-push.minX, Math.max(push.maxZ, -push.minZ)));
             Vector3dm minNoPush = min.clone();
             minNoPush.setX(minNoPush.getX() + Math.min(push.minX, -residual));
+            minNoPush.setY(minNoPush.getY() - uncertainty.getY());
             minNoPush.setZ(minNoPush.getZ() + Math.min(push.minZ, -residual));
             Vector3dm maxNoPush = max.clone();
             maxNoPush.setX(maxNoPush.getX() + Math.max(push.maxX, residual));
+            maxNoPush.setY(maxNoPush.getY() + uncertainty.getY());
             maxNoPush.setZ(maxNoPush.getZ() + Math.max(push.maxZ, residual));
             minVector = vector.vector.clone().add(minNoPush);
             maxVector = vector.vector.clone().add(maxNoPush);
@@ -670,26 +747,13 @@ public class PredictionEngine {
             if (bounceY < 0) {
                 minVector.setY(bounceY);
             } else {
-                maxVector.setY(bounceY);
+                maxVector.setY(LandingUncertainty.computeUpperBound(
+                        player, vector, isElytraCandidate, bounceY, maxVector.getY()));
             }
         }
 
-        if (isElytraFlight && (player.verticalCollision || player.lastOnGround || player.onGround)
-                && player.uncertaintyHandler.fireworksBox != null) {
-            player.uncertaintyHandler.boxMutatorScratch |= UncertaintyHandler.BOX_ELYTRA_GROUND;
-            // X/Z masking only when descending into ground (closes the level/rising ceiling-grind exploit);
-            // the Y collision-stop is kept for both directions (it doesn't mask horizontal speed).
-            if (vector.vector.getY() < 0) {
-                double bonus = Math.min(0.2, Math.abs(vector.vector.getY()) * 0.15);
-                minVector.setX(minVector.getX() - bonus);
-                minVector.setZ(minVector.getZ() - bonus);
-                maxVector.setX(maxVector.getX() + bonus);
-                maxVector.setZ(maxVector.getZ() + bonus);
-                maxVector.setY(Math.max(maxVector.getY(), 0));
-            } else if (vector.vector.getY() > 0) {
-                minVector.setY(Math.min(minVector.getY(), 0));
-            }
-        }
+        ElytraUncertainty.applyGlideLaunchUncertainty(player, maxVector);
+        ElytraUncertainty.applyElytraGroundFireworkBounds(player, vector, minVector, maxVector, isElytraFlight);
 
         // Handles stuff like missing idle packet causing gravity to be missed (plus 0.03 of course)
         double gravityOffset = player.pointThreeEstimator.getAdditionalVerticalUncertainty(vector);
@@ -720,7 +784,7 @@ public class PredictionEngine {
 
         // Hidden slime block bounces by missing idle tick and 0.03
         // Not for ridden mobs, they move every tick so the bounce is never hidden
-        if (!isElytraFlight && player.actualMovement.getY() >= 0 && player.uncertaintyHandler.influencedByBouncyBlock()
+        if (!isElytraCandidate && player.actualMovement.getY() >= 0 && player.uncertaintyHandler.influencedByBouncyBlock()
                 && !(player.inVehicle() && player.compensatedEntities.self.getRiding().isLivingEntity)) {
             if (player.uncertaintyHandler.thisTickSlimeBlockUncertainty != 0 && !vector.isJump()) { // jumping overrides slime block
                 player.uncertaintyHandler.boxMutatorScratch |= UncertaintyHandler.BOX_SLIME;
@@ -743,7 +807,7 @@ public class PredictionEngine {
         // Thank mojang for removing the idle packet resulting in this hacky mess
 
         // Vanilla doesn't apply levitation while gliding; gate like the slime/piston/shulker terms.
-        if (!isElytraFlight) {
+        if (!isElytraCandidate) {
             double beforeMinY = box.minY, beforeMaxY = box.maxY;
             double levitation = player.pointThreeEstimator.positiveLevitation(maxVector.getY());
             box.combineToMinimum(box.minX, levitation, box.minZ);
@@ -764,25 +828,7 @@ public class PredictionEngine {
         if (hiddenSneak.minX != 0 || hiddenSneak.minZ != 0 || hiddenSneak.maxX != 0 || hiddenSneak.maxZ != 0) {
             player.uncertaintyHandler.boxMutatorScratch |= UncertaintyHandler.BOX_SNEAKING;
         }
-        box.minX += hiddenSneak.minX;
-        box.minZ += hiddenSneak.minZ;
-        box.maxX += hiddenSneak.maxX;
-        box.maxZ += hiddenSneak.maxZ;
-
-        // Applying rocket lenience to coasting would turn it into acceleration carried into the next tick.
-        if (vector.isFireworkBoost() && player.uncertaintyHandler.fireworksBox != null) {
-            player.uncertaintyHandler.boxMutatorScratch |= UncertaintyHandler.BOX_FIREWORKS;
-            box.expandMin(
-                player.uncertaintyHandler.fireworksBox.minX,
-                player.uncertaintyHandler.fireworksBox.minY,
-                player.uncertaintyHandler.fireworksBox.minZ
-            );
-            box.expandMax(
-                player.uncertaintyHandler.fireworksBox.maxX,
-                player.uncertaintyHandler.fireworksBox.maxY,
-                player.uncertaintyHandler.fireworksBox.maxZ
-            );
-        }
+        ElytraUncertainty.applyHiddenSneakVelocity(box, hiddenSneak, player, vector, isElytraCandidate);
 
         SimpleCollisionBox rod = player.uncertaintyHandler.fishingRodPullBox;
         if (rod != null) {
@@ -793,12 +839,29 @@ public class PredictionEngine {
 
         // Player velocity can multiply 0.4-0.45 (guess on max) when the player is on slime with
         // a Y velocity of 0 to 0.1.  Because 0.03 we don't know this so just give lenience here
+        // With the tick end packet and on foot it gets simulated instead (Collisions.stepOnSlime)
         //
         // Stuck on edge also reduces the player's movement.  It's wrong by 0.05 so hard to implement.
-        if (!isElytraFlight && (player.uncertaintyHandler.stuckOnEdge.hasOccurredSince(0) || player.uncertaintyHandler.influencedBySlime())) {
+        boolean slimeSimulated = Collisions.simulatesSlime(player);
+        if (!isElytraCandidate && (player.uncertaintyHandler.stuckOnEdge.hasOccurredSince(0) || (player.uncertaintyHandler.influencedBySlime() && !slimeSimulated))) {
             player.uncertaintyHandler.boxMutatorScratch |= UncertaintyHandler.BOX_EDGE_OR_SLIME;
             // Avoid changing Y axis
             box.expandToAbsoluteCoordinates(0, box.maxY, 0);
+        }
+
+        // Slime only slows last tick's velocity, not the input, so turning around on it can end up past zero.
+        // 1.21.2+ only, it applies the block speed multiplier before the slime now (#2706)
+        if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_21_2)
+                && player.uncertaintyHandler.influencedBySlime() && !vector.isKnockback() && !vector.isExplosion()) {
+            Vector3dm carried = carriedVelocity(vector);
+            if (carried != null && !slimeSimulated) {
+                box.combineToMinimum(vector.vector.getX() - 0.6 * carried.getX(), box.minY, vector.vector.getZ() - 0.6 * carried.getZ());
+            } else if (carried != null && player.getClientVersion().isOlderThan(ClientVersion.V_26_2)) {
+                // Simulated, but before 26.2 walking on slime keeps a tiny bounce, so the slowdown flips between
+                // 0.4003 and 0.4154 from tick to tick and ours can be on the other tick. 5% either way covers it
+                box.combineToMinimum(vector.vector.getX() - 0.05 * carried.getX(), box.minY, vector.vector.getZ() - 0.05 * carried.getZ());
+                box.combineToMinimum(vector.vector.getX() + 0.05 * carried.getX(), box.minY, vector.vector.getZ() + 0.05 * carried.getZ());
+            }
         }
 
         // Alright, so hard lerping entities are a pain to support.
@@ -836,11 +899,9 @@ public class PredictionEngine {
         boolean hardEntityNearby = player.uncertaintyHandler.lastHardCollidingLerpingEntity.hasOccurredSince(3);
         // Elytra flight near a hard entity must also expand toward 0,0,0, not the old expand(0.3,0.1,0.3)
         // which opened an in-air boost (upward + horizontal).
-        if (player.uncertaintyHandler.lastVehicleSwitch.hasOccurredSince(0) || hardEntityNearby || (!isElytraFlight && player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_13) && vector.vector.getY() > 0 && vector.isZeroPointZeroThree() && !Collisions.isEmpty(player, GetBoundingBox.getBoundingBoxFromPosAndSize(player, player.lastX, vector.vector.getY() + player.lastY + 0.6, player.lastZ, 0.6f, 1.26f)))) {
+        if (player.uncertaintyHandler.lastVehicleSwitch.hasOccurredSince(0) || hardEntityNearby || (!isElytraCandidate && player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_1_13) && vector.vector.getY() > 0 && vector.isZeroPointZeroThree() && !Collisions.isEmpty(player, GetBoundingBox.getBoundingBoxFromPosAndSize(player, player.lastX, vector.vector.getY() + player.lastY + 0.6, player.lastZ, 0.6f, 1.26f)))) {
             player.uncertaintyHandler.boxMutatorScratch |= UncertaintyHandler.BOX_HARD_ENTITY_COLLAPSE;
             box.expandToAbsoluteCoordinates(0, 0, 0);
-            // vanilla entity soft-push: 0.05/tick horizontal, Y=0. Cover it for gliders without reopening upward boost.
-            if (isElytraFlight && hardEntityNearby) box.expand(0.05, 0, 0.05);
         }
 
 
@@ -850,12 +911,13 @@ public class PredictionEngine {
         if (player.uncertaintyHandler.lastVehicleSwitch.hasOccurredSince(1)) {
             player.uncertaintyHandler.boxMutatorScratch |= UncertaintyHandler.BOX_VEHICLE_FRICTION;
             float airDrag = BlockProperties.getModifiedAirDrag(0.91F, player);
+            float verticalDrag = BlockProperties.getModifiedAirDrag(0.98F, player);
             double trueFriction = player.lastOnGround ? player.friction : airDrag;
             if (player.wasTouchingLava) trueFriction = 0.5;
             if (player.wasTouchingWater) trueFriction = 0.96;
 
-            double maxY = Math.max(box.maxY, box.maxY + ((box.maxY - player.gravity) * airDrag));
-            double minY = Math.min(box.minY, box.minY + ((box.minY - player.gravity) * airDrag));
+            double maxY = Math.max(box.maxY, box.maxY + ((box.maxY - player.gravity) * verticalDrag));
+            double minY = Math.min(box.minY, box.minY + ((box.minY - player.gravity) * verticalDrag));
             double minX = Math.min(box.minX, box.minX + (-player.speed * trueFriction));
             double minZ = Math.min(box.minZ, box.minZ + (-player.speed * trueFriction));
             double maxX = Math.max(box.maxX, box.maxX + (player.speed * trueFriction));
@@ -889,7 +951,7 @@ public class PredictionEngine {
             maxVector.setZ(Math.max(maxVector.getZ() + pistonZ, pistonZ));
         }
 
-        if (!isElytraFlight && player.uncertaintyHandler.lastShulkerBoxNearby.hasOccurredSince(3)
+        if (!isElytraCandidate && player.uncertaintyHandler.lastShulkerBoxNearby.hasOccurredSince(3)
                 && !hardEntityNearby) {
             player.uncertaintyHandler.boxMutatorScratch |= UncertaintyHandler.BOX_SHULKER;
             maxVector.setY(Math.min(maxVector.getY(), 0.55));
@@ -945,24 +1007,32 @@ public class PredictionEngine {
         }
 
         InputTransformer<?> inputTransformer = InputTransformer.getTransformer(player);
+        final boolean baseSlowedByUsingItem = player.packetStateData.isSlowedByUsingItem();
+        final boolean baseSlowMovement = player.isSlowMovement;
         for (int loopSlowed = 0; loopSlowed <= 1; loopSlowed++) {
+            final boolean slowMovement = baseSlowMovement ^ (loopSlowed == 1);
             // Loop twice for the using item status if the player is using a trident
             // (Or in the future mojang desync's with another item and we can't be sure)
             //
             // I tried using delays, vertical collision detection, and other methods for sneaking
             // But nothing works as well as brute force
             for (int loopUsingItem = 0; loopUsingItem <= 1; loopUsingItem++) {
+                final boolean slowedByUsingItem = baseSlowedByUsingItem ^ (loopUsingItem == 1);
                 for (VectorData possibleLastTickOutput : possibleVectors) {
                     // Only do this when there is tick skipping (unless we want to allow cheating)
                     if (loopSlowed == 1 && !possibleLastTickOutput.isZeroPointZeroThree() && player.isForceSlowMovement())
                         continue;
                     for (int strafe = strafeMin; strafe <= strafeMax; strafe++) {
                         for (int forward = forwardMin; forward <= forwardMax; forward++) {
-                            Input input = inputTransformer.transformInputsToVector(player, strafe, 0, forward);
+                            Input input = inputTransformer.transformInputsToVector(player, strafe, forward, slowedByUsingItem, slowMovement);
                             VectorData result = new VectorData(possibleLastTickOutput.vector.clone()
                                     .add(inputTransformer.getMovementResultFromInput(player, input, speed, player.yaw)),
                                     possibleLastTickOutput, VectorData.VectorType.InputResult);
                             result.input = input.vector();
+                            result.rawStrafe = (byte) strafe;
+                            result.rawForward = (byte) forward;
+                            result.slowMovement = slowMovement;
+                            result.hasInput = true;
 
                             if (!doStuckSpeed) {
                                 returnVectors.add(result);
@@ -971,7 +1041,7 @@ public class PredictionEngine {
 
                             if (player.uncertaintyHandler.shouldSimulateStuckSpeed) {
                                 // only simulate no stuck speed if player is leaving
-                                if (player.uncertaintyHandler.stuckSpeedMultiplierMask == 0 || !player.isForceStuckSpeed())
+                                if (player.uncertaintyHandler.minimumStuckSpeedMultiplierMask == 0 || !player.isForceStuckSpeed())
                                     addStuckSpeedResult(player, returnVectors, result, null, loopUsingItem == 1);
                                 addStuckSpeedResult(player, returnVectors, result, player.stuckSpeedMultiplier, loopUsingItem == 1);
                                 addPossibleStuckSpeedResults(player, returnVectors, result, loopUsingItem == 1);
@@ -985,13 +1055,7 @@ public class PredictionEngine {
                         }
                     }
                 }
-
-                player.packetStateData.setSlowedByUsingItem(!player.packetStateData.isSlowedByUsingItem());
             }
-            // TODO: Secure this? Do we care about minor 1.9-1.18.1 (not 1.18.2+!) bypasses that no client exploits yet?
-            // I personally don't care because 1.8 and 1.18.2 are much more popular than any weird version
-            // Who would notice a tick of non-slow movement when netcode is so terrible that it just looks normal
-            player.isSlowMovement = !player.isSlowMovement;
         }
     }
 
@@ -1019,6 +1083,11 @@ public class PredictionEngine {
     public boolean canSwimHop(GrimPlayer player) {
         // Boats cannot swim hop, all other living entities should be able to.
         if (player.inVehicle() && player.compensatedEntities.self.getRiding().isBoat)
+            return false;
+
+        // 26.4+ only hops out of a fluid while jumping or swimming, a ridden entity always can
+        if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_26_4) && !player.inVehicle()
+                && !player.isJumping && !player.isSwimming)
             return false;
 
         // Vanilla system ->

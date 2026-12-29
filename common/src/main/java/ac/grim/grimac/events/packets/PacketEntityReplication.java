@@ -45,11 +45,13 @@ import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEn
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityRotation;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityStatus;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityTeleport;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerHeldItemChange;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPlayerInfo;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPlayerInfoRemove;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPlayerInfoUpdate;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerRemoveEntityEffect;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSetPassengers;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSetPlayerInventory;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSetSlot;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnEntity;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnLivingEntity;
@@ -147,7 +149,7 @@ public class PacketEntityReplication extends GrimProcessor implements PacketRece
             VecDelta delta = null;
 
             if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_26_3)) {
-                delta = ViaMovementTranslator.convert(player.getClientVersion(), move.getServerVersion(), move.getDelta());
+                delta = ViaMovementTranslator.convert(player.getClientVersion(), move.getServerVersion(), trackedEntityType(move.getEntityId()), move.getDelta());
             } else if (move.getServerVersion().isNewerThanOrEquals(ServerVersion.V_26_3)) {
                 LinearVecDelta legacyDelta = ViaMovementTranslator.modernToLegacy(move.getDelta());
                 deltaX = legacyDelta.dx();
@@ -165,7 +167,7 @@ public class PacketEntityReplication extends GrimProcessor implements PacketRece
 
             float rotationScale = player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_26_3) ? 1F : 0.7111111F;
             if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_26_3)) {
-                delta = ViaMovementTranslator.convert(player.getClientVersion(), move.getServerVersion(), move.getDelta());
+                delta = ViaMovementTranslator.convert(player.getClientVersion(), move.getServerVersion(), trackedEntityType(move.getEntityId()), move.getDelta());
             } else if (move.getServerVersion().isNewerThanOrEquals(ServerVersion.V_26_3)) {
                 LinearVecDelta legacyDelta = ViaMovementTranslator.modernToLegacy(move.getDelta());
                 deltaX = legacyDelta.dx();
@@ -177,7 +179,13 @@ public class PacketEntityReplication extends GrimProcessor implements PacketRece
         } else if (event.getPacketType() == PacketType.Play.Server.ENTITY_TELEPORT) {
             WrapperPlayServerEntityTeleport move = new WrapperPlayServerEntityTeleport(event);
             Vector3d pos = move.getPosition();
-            LinearPositionPath path = player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_26_3) ? new LinearPositionPath(pos) : null;
+            PositionPath path = null;
+            if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_26_3)) {
+                // ViaVersion sends the teleports of servers older than 1.21.2 as position syncs, which 26.3 makes stepped
+                path = move.getServerVersion().isOlderThan(ServerVersion.V_1_21_2)
+                        ? ViaMovementTranslator.convert(player.getClientVersion(), move.getServerVersion(), trackedEntityType(move.getEntityId()), new LinearPositionPath(pos))
+                        : new LinearPositionPath(pos);
+            }
             handleMoveEntity(event, move.getEntityId(), pos.getX(), pos.getY(), pos.getZ(), move.getYaw(), move.getPitch(), false, true, null, path);
         } else if (event.getPacketType() == PacketType.Play.Server.ENTITY_POSITION_SYNC) {
             // ENTITY_TELEPORT but without relative flags
@@ -185,7 +193,7 @@ public class PacketEntityReplication extends GrimProcessor implements PacketRece
             final Vector3d pos;
             PositionPath path = null;
             if (player.getClientVersion().isNewerThanOrEquals(ClientVersion.V_26_3)) {
-                path = ViaMovementTranslator.convert(player.getClientVersion(), move.getServerVersion(), move.getPosition());
+                path = ViaMovementTranslator.convert(player.getClientVersion(), move.getServerVersion(), trackedEntityType(move.getId()), move.getPosition());
                 pos = path.getEndPosition();
             } else if (move.getServerVersion().isNewerThanOrEquals(ServerVersion.V_26_3)) {
                 pos = ViaMovementTranslator.modernToLegacy(move.getPosition()).getEndPosition();
@@ -193,8 +201,6 @@ public class PacketEntityReplication extends GrimProcessor implements PacketRece
                 pos = move.getValues().getPosition();
             }
 
-            // TODO this isn't technically correct
-            // If the position sync is to a pos > 4096 from the entity pos, client does some special stuff without interpolation
             handleMoveEntity(event, move.getId(), pos.getX(), pos.getY(), pos.getZ(), move.getYRot(), move.getXRot(), false, true, null, path);
         } else if (event.getPacketType() == PacketType.Play.Server.ENTITY_ROTATION) { // Affects interpolation
             WrapperPlayServerEntityRotation move = new WrapperPlayServerEntityRotation(event);
@@ -202,8 +208,12 @@ public class PacketEntityReplication extends GrimProcessor implements PacketRece
             handleMoveEntity(event, move.getEntityId(), 0, 0, 0, move.getYaw() * rotationScale, move.getPitch() * rotationScale, true, false, null, null);
         } else if (event.getPacketType() == PacketType.Play.Server.ENTITY_METADATA) {
             WrapperPlayServerEntityMetadata entityMetadata = new WrapperPlayServerEntityMetadata(event);
+            boolean detachedFirework = player.fireworks != null && player.fireworks.trackServerMetadata(entityMetadata.getEntityId(), entityMetadata.getEntityMetadata());
             schedulePoseTransition(entityMetadata, event);
             player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> player.compensatedEntities.updateEntityMetadata(entityMetadata.getEntityId(), entityMetadata.getEntityMetadata()));
+            if (detachedFirework && maxFireworkBoostPing > 0) {
+                player.fireworks.scheduleDestroyExpiryGuard(event, player.lastTransactionSent.get() + 1, maxFireworkBoostPing);
+            }
         } else if (event.getPacketType() == PacketType.Play.Server.ENTITY_EQUIPMENT) {
             WrapperPlayServerEntityEquipment equipment = new WrapperPlayServerEntityEquipment(event);
             player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> player.compensatedEntities.updateEntityEquipment(equipment.getEntityId(), equipment.getEquipment()));
@@ -286,8 +296,12 @@ public class PacketEntityReplication extends GrimProcessor implements PacketRece
             // The attributes for this entity is active, currently
             if (isDirectlyAffectingPlayer(player, entityID)) player.sendTransaction();
 
-            player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(),
+            final int transaction = player.lastTransactionSent.get();
+            player.latencyUtils.addRealTimeTask(transaction,
                     () -> player.compensatedEntities.updateAttributes(entityID, attributes.getProperties()));
+            if (entityID == player.entityID) {
+                player.latencyUtils.addRealTimeTask(transaction + 1, player.compensatedEntities::confirmSpeedUpdate);
+            }
         } else if (event.getPacketType() == PacketType.Play.Server.ENTITY_STATUS) {
             WrapperPlayServerEntityStatus status = new WrapperPlayServerEntityStatus(event);
             // This hasn't changed from 1.7.2 to 1.17
@@ -301,9 +315,7 @@ public class PacketEntityReplication extends GrimProcessor implements PacketRece
 
             if (status.getStatus() == 9) {
                 if (status.getEntityId() != player.entityID) return;
-
-                player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> player.packetStateData.setSlowedByUsingItem(false));
-                player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get() + 1, () -> player.packetStateData.setSlowedByUsingItem(false));
+                ServerItemUseReplicationHandler.handleFinishItemUseStatus(player, event);
             }
 
             if (status.getStatus() == 31) {
@@ -321,72 +333,20 @@ public class PacketEntityReplication extends GrimProcessor implements PacketRece
                 player.compensatedEntities.self.opLevel = status.getStatus() - 24;
             }
         } else if (event.getPacketType() == PacketType.Play.Server.SET_SLOT) {
-            WrapperPlayServerSetSlot slot = new WrapperPlayServerSetSlot(event);
-
-            if (slot.getWindowId() == 0) {
-                Runnable task = () -> {
-                    if (slot.getSlot() - 36 == player.packetStateData.lastSlotSelected && (
-                            !player.inventory.getHeldItem().is(slot.getItem().getType()) || player.getClientVersion().isOlderThanOrEquals(ClientVersion.V_1_8)
-                    ) || slot.getSlot() == 45 && !player.inventory.getOffHand().is(slot.getItem().getType())) {
-                        InteractionHand hand = slot.getSlot() == 45 ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
-                        if (hand == player.packetStateData.itemInUseHand) {
-                            player.packetStateData.setSlowedByUsingItem(false);
-                        }
-
-                        if (player.isResetItemUsageOnItemUpdate() && hand == GrimAPI.INSTANCE.getItemResetHandler().getItemUsageHand(player.platformPlayer)) {
-                            GrimAPI.INSTANCE.getItemResetHandler().resetItemUsage(player.platformPlayer);
-                        }
-                    }
-                };
-
-                player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), task);
-                player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get() + 1, task);
-            }
+            ServerItemUseReplicationHandler.handleSetSlot(player, event, new WrapperPlayServerSetSlot(event));
+        } else if (event.getPacketType() == PacketType.Play.Server.SET_PLAYER_INVENTORY) {
+            ServerItemUseReplicationHandler.handleSetPlayerInventory(player, event, new WrapperPlayServerSetPlayerInventory(event));
         } else if (event.getPacketType() == PacketType.Play.Server.WINDOW_ITEMS) {
-            WrapperPlayServerWindowItems items = new WrapperPlayServerWindowItems(event);
-
-            if (items.getWindowId() == 0) { // Player inventory
-                Runnable task = () -> {
-                    if (player.getClientVersion().isOlderThanOrEquals(ClientVersion.V_1_8)) {
-                        player.packetStateData.setSlowedByUsingItem(false);
-                        if (player.isResetItemUsageOnItemUpdate()) {
-                            GrimAPI.INSTANCE.getItemResetHandler().resetItemUsage(player.platformPlayer);
-                        }
-                    } else {
-                        if (items.getItems().size() > 45 && !player.inventory.getOffHand().is(items.getItems().get(45).getType())) {
-                            if (player.packetStateData.itemInUseHand == InteractionHand.OFF_HAND) {
-                                player.packetStateData.setSlowedByUsingItem(false);
-                            }
-
-                            if (player.isResetItemUsageOnItemUpdate() && GrimAPI.INSTANCE.getItemResetHandler().getItemUsageHand(player.platformPlayer) == InteractionHand.OFF_HAND) {
-                                GrimAPI.INSTANCE.getItemResetHandler().resetItemUsage(player.platformPlayer);
-                            }
-                        }
-
-                        if (!player.inventory.getHeldItem().is(items.getItems().get(player.packetStateData.lastSlotSelected + 36).getType())) {
-                            if (player.packetStateData.itemInUseHand == InteractionHand.MAIN_HAND) {
-                                player.packetStateData.setSlowedByUsingItem(false);
-                            }
-
-                            if (player.isResetItemUsageOnItemUpdate() && GrimAPI.INSTANCE.getItemResetHandler().getItemUsageHand(player.platformPlayer) == InteractionHand.MAIN_HAND) {
-                                GrimAPI.INSTANCE.getItemResetHandler().resetItemUsage(player.platformPlayer);
-                            }
-                        }
-                    }
-                };
-
-                player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), task);
-                player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get() + 1, task);
-            }
+            ServerItemUseReplicationHandler.handleWindowItems(player, event, new WrapperPlayServerWindowItems(event));
+        } else if (event.getPacketType() == PacketType.Play.Server.HELD_ITEM_CHANGE) {
+            ServerItemUseReplicationHandler.handleServerHeldItemChange(player, event, new WrapperPlayServerHeldItemChange(event));
         }
 
-        // 1.8 clients fail to send the RELEASE_USE_ITEM packet when a window is opened client sided while using an item
-        else if (event.getPacketType() == PacketType.Play.Server.OPEN_WINDOW) {
-            player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> player.packetStateData.setSlowedByUsingItem(false));
-            player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get() + 1, () -> player.packetStateData.setSlowedByUsingItem(false));
-        } else if (event.getPacketType() == PacketType.Play.Server.OPEN_HORSE_WINDOW) {
-            player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> player.packetStateData.setSlowedByUsingItem(false));
-            player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get() + 1, () -> player.packetStateData.setSlowedByUsingItem(false));
+        // 1.8 clients fail to send the RELEASE_USE_ITEM packet when a window or book is opened client sided while using an item
+        else if (event.getPacketType() == PacketType.Play.Server.OPEN_WINDOW
+                || event.getPacketType() == PacketType.Play.Server.OPEN_HORSE_WINDOW
+                || event.getPacketType() == PacketType.Play.Server.OPEN_BOOK) {
+            ServerItemUseReplicationHandler.handleOpenWindowOrBook(player, event);
         } else if (event.getPacketType() == PacketType.Play.Server.SET_PASSENGERS) {
             WrapperPlayServerSetPassengers mount = new WrapperPlayServerSetPassengers(event);
 
@@ -428,6 +388,7 @@ public class PacketEntityReplication extends GrimProcessor implements PacketRece
 
             int[] destroyEntityIds = destroy.getEntityIds();
 
+            boolean destroyedAttachedFirework = player.fireworks != null && player.fireworks.onServerEntitiesDestroyed(destroyEntityIds);
             for (int entityID : destroyEntityIds) {
                 despawnedEntitiesThisTransaction.add(entityID);
                 player.compensatedEntities.serverPositionsMap.remove(entityID);
@@ -449,17 +410,8 @@ public class PacketEntityReplication extends GrimProcessor implements PacketRece
 
             // Don't let the player freeze transactions to keep the firework boost velocity + uncertainty
             // Also generally prevents people with high ping gaining too high an advantage in firework use
-            if (maxFireworkBoostPing > 0) {
-                player.runNettyTaskInMs(() -> {
-                    if (player.lastTransactionReceived.get() >= destroyTransaction) return;
-                    for (int entityID : destroyEntityIds) {
-                        // If the player has a firework boosting them, setback
-                        if (player.fireworks.hasFirework(entityID)) {
-                            player.getSetbackTeleportUtil().executeViolationSetback();
-                            break;
-                        }
-                    }
-                }, maxFireworkBoostPing);
+            if (destroyedAttachedFirework && maxFireworkBoostPing > 0) {
+                player.fireworks.scheduleDestroyExpiryGuard(event, destroyTransaction, maxFireworkBoostPing);
             }
         }
     }
@@ -486,8 +438,15 @@ public class PacketEntityReplication extends GrimProcessor implements PacketRece
         if (wasInVehicle || inThisVehicle) {
             player.sendTransaction();
         }
+        final boolean mounted = inThisVehicle;
         player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
             PacketEntity vehicle = player.compensatedEntities.getEntity(vehicleID);
+
+            if (mounted) {
+                player.compensatedEntities.untrackedVehicle = vehicle == null ? vehicleID : null;
+            } else if (player.compensatedEntities.untrackedVehicle != null && player.compensatedEntities.untrackedVehicle == vehicleID) {
+                player.compensatedEntities.untrackedVehicle = null;
+            }
 
             // Vanilla likes sending null vehicles, so we must ignore those like the client ignores them
             if (vehicle == null) return;
@@ -504,6 +463,11 @@ public class PacketEntityReplication extends GrimProcessor implements PacketRece
                 passenger.mount(vehicle);
             }
         });
+    }
+
+    private @Nullable EntityType trackedEntityType(int entityId) {
+        TrackerData data = player.compensatedEntities.getTrackedEntity(entityId);
+        return data == null ? null : data.getEntityType();
     }
 
     private void handleMoveEntity(PacketSendEvent event, int entityId, double deltaX, double deltaY, double deltaZ, Float yaw, Float pitch, boolean isRelative, boolean hasPos, @Nullable VecDelta delta, @Nullable PositionPath path) {
@@ -573,7 +537,9 @@ public class PacketEntityReplication extends GrimProcessor implements PacketRece
         long sentAtNanos = hasPos ? System.nanoTime() : 0;
         if (hasPos) data.recordPositionUpdate(lastTrans + 1, player.lastTransactionReceived.get(), sentAtNanos);
 
-        boolean positionSync = event.getPacketType() == PacketType.Play.Server.ENTITY_POSITION_SYNC;
+        // ViaVersion turns the teleports of older servers into position syncs
+        boolean positionSync = event.getPacketType() == PacketType.Play.Server.ENTITY_POSITION_SYNC
+                || event.getPacketType() == PacketType.Play.Server.ENTITY_TELEPORT && PacketEvents.getAPI().getServerManager().getVersion().isOlderThan(ServerVersion.V_1_21_2);
         EntityMovementTransaction task = new EntityMovementTransaction(player, entityId, path, yaw, pitch, isRelative, hasPos, deltaX, deltaY, deltaZ, positionSync, lastTrans, data);
         player.latencyUtils.addRealTimeTask(lastTrans, task);
         player.latencyUtils.addRealTimeTask(lastTrans + 1, task);
@@ -584,6 +550,9 @@ public class PacketEntityReplication extends GrimProcessor implements PacketRece
             player.sendTransaction();
         }
 
+        if (player.fireworks != null) {
+            player.fireworks.onServerEntitySpawned(entityID);
+        }
         player.compensatedEntities.serverPositionsMap.put(entityID, new TrackerData(position.getX(), position.getY(), position.getZ(), xRot, yRot, type, player.lastTransactionSent.get()));
 
         player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {

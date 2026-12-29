@@ -99,9 +99,6 @@ Simulation:
     # 设置回弹的违规等级阈值
     # 1 为旧行为
     setback-violation-threshold: 1
-    # Max residual tolerance for firework look interpolation (blocks/tick)
-    # Increase to 0.10 if getting false positives during fast turns with fireworks
-    firework-residual-cap: 0.05
 
 # Flying prediction - validates creative/ability flying speed
 # This was previously disabled in GrimAC, allowing unlimited fly speed
@@ -141,7 +138,7 @@ NoSlow:
     # 启用 NoSlow 后，标记量持续为 0.03-0.2
     threshold: 0.001
     # 到达多少VL时回弹
-    setbackvl: 5
+    setbackvl: 1
     # 当玩家使用一个物品并被它减慢时衰减多少VL
     decay: 0.05
 

@@ -88,9 +88,6 @@ Simulation:
     # Geri alma için ihlal seviyesi eşiği
     # Eski davranış için 1
     setback-violation-threshold: 1
-    # Max residual tolerance for firework look interpolation (blocks/tick)
-    # Increase to 0.10 if getting false positives during fast turns with fireworks
-    firework-residual-cap: 0.05
 
 # Flying prediction - validates creative/ability flying speed
 # This was previously disabled in GrimAC, allowing unlimited fly speed
@@ -131,7 +128,7 @@ NoSlow:
     # NoSlow açıkken 0.03-0.2 aralığında sürekli olarak uyarı verir
     threshold: 0.001
     # NoSlow'un sağladığı avantajı ortadan kaldırmak için ilk itemi hızlı bir şekilde geri alın
-    setbackvl: 5
+    setbackvl: 1
     # Oyuncu bir eşya kullandığında VE onun tarafından yavaşlatıldığında beklenilen zaman
     decay: 0.05
 
